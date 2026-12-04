@@ -116,7 +116,7 @@ Each imported Agent App generates an **`app_<app-id>`** tool that returns the fu
 
 ## Architecture
 
-![Architecture](images/architecture.png)
+![Architecture](images/architecture.en.svg)
 
 ---
 
