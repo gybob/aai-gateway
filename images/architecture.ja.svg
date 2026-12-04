@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="ja" width="1280" height="508" viewBox="0 0 1280 508" role="img" aria-labelledby="title desc">
+  <title id="title">AAI Gateway のアーキテクチャ</title>
+  <desc id="desc">Claude Code, Codex, OpenCode → AAI Gateway → MCP サーバー, スキル, ACP エージェント</desc>
+  <rect width="1280" height="508" fill="#fff"/>
+  <g font-family="Arial, Hiragino Sans, Malgun Gothic, Apple SD Gothic Neo, sans-serif" text-anchor="middle">
+    <rect x="130" y="12" width="242" height="50" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="251" y="44" font-size="20" font-weight="600" fill="#1c1d20">Claude Code</text>
+    <rect x="389" y="12" width="242" height="50" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="510" y="44" font-size="20" font-weight="600" fill="#1c1d20">Codex</text>
+    <rect x="648" y="12" width="242" height="50" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="769" y="44" font-size="20" font-weight="600" fill="#1c1d20">OpenCode</text>
+    <rect x="907" y="12" width="242" height="50" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="1028" y="44" font-size="20" font-weight="600" fill="#1c1d20">…</text>
+    <text x="640" y="83" font-size="16" font-weight="400" fill="#51575f">単一の MCP 接続（stdio）</text>
+    <path d="M 634 89 h 12 l -6 10 z" fill="#707782"/>
+    <rect x="24" y="104" width="1232" height="308" rx="14" fill="#fff" stroke="#0664ef" stroke-width="2.8"/>
+    <text x="640" y="137" font-size="25" font-weight="650" fill="#055cd5">AAI Gateway</text>
+    <rect x="52" y="151" width="1176" height="39" rx="8" fill="#f5f5f5" stroke="#343a43" stroke-width="1.4"/>
+    <text x="640" y="177" font-size="17" font-weight="400" fill="#1c1d20">MCP サーバー · MCP のリクエストとレスポンスを処理するプロトコル層</text>
+    <rect x="52" y="200" width="1176" height="132" rx="8" fill="#eaf4ff" stroke="#a8cfff" stroke-width="1.4"/>
+    <text x="640" y="228" font-size="20" font-weight="600" fill="#055cd5">Core Gateway · 中核となる処理</text>
+    <rect x="66" y="243" width="220" height="74" rx="8" fill="#0563ea" stroke="#0563ea" stroke-width="1.4"/>
+    <text x="176" y="273" font-size="17" font-weight="600" fill="#fff">段階的な開示</text>
+    <text x="176" y="299" font-size="15" font-weight="400" fill="#fff">コンテキストを90%以上削減</text>
+    <rect x="298" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
+    <text x="408" y="273" font-size="17" font-weight="600" fill="#192029">一度の設定で</text>
+    <text x="408" y="299" font-size="15" font-weight="400" fill="#192029">全エージェントに共有</text>
+    <rect x="530" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
+    <text x="640" y="273" font-size="17" font-weight="600" fill="#192029">ホットリロード</text>
+    <text x="640" y="299" font-size="15" font-weight="400" fill="#192029">再起動不要</text>
+    <rect x="762" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
+    <text x="872" y="273" font-size="17" font-weight="600" fill="#192029">自然言語で</text>
+    <text x="872" y="299" font-size="15" font-weight="400" fill="#192029">検索・インストール</text>
+    <rect x="994" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
+    <text x="1104" y="273" font-size="17" font-weight="600" fill="#192029">エージェントごとに</text>
+    <text x="1104" y="299" font-size="15" font-weight="400" fill="#192029">公開範囲を設定</text>
+    <rect x="52" y="347" width="788" height="44" rx="8" fill="#f5f5f5" stroke="#343a43" stroke-width="1.4"/>
+    <text x="446" y="375" font-size="17" font-weight="400" fill="#1c1d20">実行コーディネーター · MCP・Skill・ACP の各実行モジュールに振り分け</text>
+    <rect x="852" y="347" width="376" height="44" rx="8" fill="#f5f5f5" stroke="#343a43" stroke-width="1.4"/>
+    <text x="1040" y="375" font-size="17" font-weight="400" fill="#1c1d20">ストレージと初期データ</text>
+    <path d="M 634 417 h 12 l -6 10 z" fill="#707782"/>
+    <rect x="83" y="434" width="352" height="62" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="259" y="460" font-size="20" font-weight="600" fill="#1c1d20">MCP サーバー</text>
+    <text x="259" y="484" font-size="15" font-weight="400" fill="#535a64">stdio / HTTP / SSE</text>
+    <rect x="464" y="434" width="352" height="62" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="640" y="460" font-size="20" font-weight="600" fill="#1c1d20">スキル</text>
+    <text x="640" y="484" font-size="15" font-weight="400" fill="#535a64">SKILL.md ファイル</text>
+    <rect x="845" y="434" width="352" height="62" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
+    <text x="1021" y="460" font-size="20" font-weight="600" fill="#1c1d20">ACP エージェント</text>
+    <text x="1021" y="484" font-size="15" font-weight="400" fill="#535a64">Claude Code / Codex / …</text>
+  </g>
+</svg>
