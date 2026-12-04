@@ -116,7 +116,7 @@ openclaw plugins install openclaw-aai-gateway-plugin
 
 ## 아키텍처
 
-![아키텍처](images/architecture.png)
+![아키텍처](images/architecture.ko.svg)
 
 ---
 
