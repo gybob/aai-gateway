@@ -7,6 +7,7 @@
  */
 
 import { AaiError } from '../errors/errors.js';
+import { getAcpExecutor } from '../executors/acp.js';
 import { getMcpExecutor } from '../executors/mcp.js';
 import {
   disableAppForAgent,
@@ -23,7 +24,6 @@ import { getDotenvPath } from '../utils/dotenv.js';
 import { logger } from '../utils/logger.js';
 
 import { AppRegistry } from './app-registry.js';
-import { AcpPrewarmBackgroundTask } from './background/acp-prewarm-task.js';
 import { BackgroundTaskManager } from './background/task-manager.js';
 import { TurnCleanupTask } from './background/turn-cleanup.js';
 import { ExecutionCoordinator } from './execution-coordinator.js';
@@ -96,9 +96,15 @@ export class Gateway {
     await this.appRegistry.loadFromDiscovery(() => loadManagedDescriptors());
 
     // Start background tasks
-    this.backgroundTasks.register(new AcpPrewarmBackgroundTask(this.appRegistry));
     this.backgroundTasks.register(new TurnCleanupTask());
     await this.backgroundTasks.startAll();
+  }
+
+  /** Stop background tasks and every downstream process this gateway started. */
+  async shutdown(): Promise<void> {
+    this.backgroundTasks.stopAll();
+    getAcpExecutor().stopAll();
+    await getMcpExecutor().closeAll();
   }
 
   // ============================================================

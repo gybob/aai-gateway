@@ -319,6 +319,15 @@ export class AcpExecutor implements TaskCapableExecutor {
     this.clearPromptTurnsForLocal(appId);
   }
 
+  /** Kill every spawned agent process. Called when the gateway shuts down. */
+  stopAll(): void {
+    this.unscheduleTurnCleanup();
+    for (const appId of [...this.states.keys()]) {
+      logger.info({ appId }, 'Stopping ACP agent on gateway shutdown');
+      this.stop(appId);
+    }
+  }
+
   private async ensureInitialized(
     appId: string,
     config: AcpAgentConfig & AcpExecutorConfig

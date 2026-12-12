@@ -21,7 +21,6 @@ aai-gateway/
 │   │   ├── import-service.ts   # MCP/Skill import orchestration
 │   │   └── background/         # Background tasks
 │   │       ├── task-manager.ts
-│   │       ├── acp-prewarm-task.ts
 │   │       └── turn-cleanup.ts
 │   ├── executors/               # Protocol executors
 │   │   ├── interface.ts        # Executor interface
@@ -237,7 +236,8 @@ Two directories:
 2. Gateway.initialize() runs:
    a. seedPrebuiltDescriptors() writes ACP agent aai.json files
    b. ManagedRegistry.scan() reads all aai.json, runs checks, populates AppRegistry
-   c. BackgroundTaskManager starts AcpPrewarmTask and TurnCleanupTask
+   c. BackgroundTaskManager starts TurnCleanupTask
+      (ACP agents are not started here; each agent process is spawned on its first use)
 3. MCP server connects stdio transport
 ```
 

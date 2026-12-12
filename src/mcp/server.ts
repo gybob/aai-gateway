@@ -29,6 +29,7 @@ export class AaiGatewayServer {
   private readonly gateway = new Gateway();
   private callerContext?: CallerContext;
   private stopGenerationWatcher?: () => void;
+  private shuttingDown = false;
 
   constructor() {
     this.server = new Server(
@@ -56,10 +57,31 @@ export class AaiGatewayServer {
     await this.server.connect(transport);
     logger.info('AAI Gateway started (stdio)');
 
-    // Clean up watcher when the server closes
-    this.server.onclose = () => {
+    // The gateway lives exactly as long as its client. The stdio transport does not
+    // notice when the client goes away, so watch stdin ourselves: EOF means the client
+    // closed the pipe or exited. Without this the gateway and every downstream process
+    // it spawned (ACP agents, stdio MCP servers) are orphaned and keep running.
+    process.stdin.once('end', () => void this.shutdown('stdin closed'));
+    process.stdin.once('close', () => void this.shutdown('stdin closed'));
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      process.once(signal, () => void this.shutdown(signal));
+    }
+    this.server.onclose = () => void this.shutdown('server closed');
+  }
+
+  private async shutdown(reason: string): Promise<void> {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    logger.info({ reason }, 'AAI Gateway shutting down');
+    let exitCode = 0;
+    try {
       this.stopGenerationWatcher?.();
-    };
+      await this.gateway.shutdown();
+    } catch (err) {
+      logger.error({ err }, 'AAI Gateway shutdown failed');
+      exitCode = 1;
+    }
+    process.exit(exitCode);
   }
 
   // ============================================================

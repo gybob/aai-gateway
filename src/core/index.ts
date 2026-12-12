@@ -1,5 +1,4 @@
 export { BackgroundTaskManager, type BackgroundTask } from './background/task-manager.js';
-export { AcpPrewarmBackgroundTask } from './background/acp-prewarm-task.js';
 export { TurnCleanupTask } from './background/turn-cleanup.js';
 
 export { AppRegistry } from './app-registry.js';

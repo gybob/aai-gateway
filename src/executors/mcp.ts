@@ -294,6 +294,11 @@ export class McpExecutor implements Executor {
     return this.disconnect(appId);
   }
 
+  /** Close every downstream connection (stdio children included). Called when the gateway shuts down. */
+  async closeAll(): Promise<void> {
+    await Promise.all([...this.clients.keys()].map((appId) => this.disconnect(appId)));
+  }
+
   private createTransport(config: McpConfig) {
     switch (config.transport) {
       case 'stdio':
