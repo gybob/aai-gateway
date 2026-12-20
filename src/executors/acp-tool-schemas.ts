@@ -71,7 +71,7 @@ const turnTools: ToolSchema[] = [
   {
     name: 'turn/watch',
     description:
-      'Watch a task until input or termination. With MCP Tasks and background=true returns a separate native monitor. Otherwise returns an immediate snapshot with watchMode=poll.',
+      'Watch a task until input or termination. With MCP Tasks and background=true returns a separate native monitor. Otherwise returns an immediate snapshot with watchMode=poll and watchFallbackReason.',
     inputSchema: {
       type: 'object',
       required: ['taskId'],
@@ -86,7 +86,16 @@ const turnTools: ToolSchema[] = [
         },
       },
     },
-    outputSchema: { type: 'object' },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        watchMode: { type: 'string', enum: ['poll'] },
+        watchFallbackReason: {
+          type: 'string',
+          enum: ['background_not_requested', 'legacy_handshake', 'tasks_capability_missing'],
+        },
+      },
+    },
   },
 
   {

@@ -352,7 +352,21 @@ Keep the original task ID from turn/start. Send a second aai:exec request on a T
 
 The returned native monitor ID belongs to this MCP connection. Subscribe to that ID and immediately call tasks/get to cover races. The monitor completes when input is required or the source ends, even if the source fails. Omit input_required from until to wait only for termination. Read result.structuredContent.observed for the source ID, status and next tool. No permission form or command is attached. Check the original turn/status for current permissions and respond with turn/respondPermission. Re-arm the monitor if work continues. For a terminal event read turn/result on the original ID. Cancelling the monitor via tasks/cancel leaves the original running.
 
-Hosts without native Tasks receive an immediate snapshot with watchMode=poll. Use turn/wait or turn/poll there. Hosts determine whether a completion notification triggers model inference. Monitor IDs do not survive disconnect. Up to 1024 monitors are retained per connection, with finished monitors eligible for eviction after an hour. Adapter permission options remain available unchanged. Audit records include optionKind when the adapter supplies a standard ACP kind.
+The outer MCP `taskId` and `result.structuredContent.watchId` identify the monitor. Use `result.structuredContent.observed.taskId` for all turn operations.
+
+When `watchMode=poll`, use turn/wait or turn/poll. Check `watchFallbackReason` to determine why the monitor was unavailable.
+
+| Reason | Action |
+| --- | --- |
+| `background_not_requested` | Pass `background: true` to turn/watch. |
+| `legacy_handshake` | Use a modern Tasks connection. Declaring Tasks in legacy initialize is insufficient. |
+| `tasks_capability_missing` | Advertise the Tasks extension in the modern request metadata. |
+
+Filter service logs by `watchId` or the source `taskId`. The gateway records creation, completion, cancellation, disconnection of active monitors, subscription notifications sent and the first terminal tasks/get request. These events cannot confirm whether the host woke a model.
+
+On restart the worker records `worker_interrupted` for each unfinished turn. A successful resume creates a `task_resumed` record linking the original ID to `resumedBy`. The original failure remains available in turn/result. Only interruptions without a continuation appear in `interruptedTasks`.
+
+Hosts determine whether a completion notification triggers model inference. Monitor IDs do not survive disconnect. Up to 1024 monitors are retained per connection, with finished monitors eligible for eviction after an hour. Adapter permission options remain available unchanged. Audit records include optionKind when the adapter supplies a standard ACP kind.
 
 ### Optional local worker
 
@@ -378,7 +392,7 @@ Use the same profile for all commands below. Without a name, service commands us
 | `aai-gateway service upgrade work` | Switch an idle worker to the invoking CLI version. Install or select that package version first. This does not download packages or change login registration. |
 | `aai-gateway service install work --dry-run` | Preview the macOS LaunchAgent or Linux user systemd unit. Remove the flag to enable startup at the next login. Use a stable installation path. Only PATH is copied into the file. |
 | `aai-gateway service uninstall work` | Remove future login startup. The active process keeps running. |
-| `aai-gateway service logs work taskId=ID` | Query audit records. Combine exact filters for taskId, sessionId, client and connectionId. |
+| `aai-gateway service logs work taskId=ID` | Query audit records. Combine exact filters for taskId, watchId, sessionId, client and connectionId. |
 
 A 2.0 worker has no management socket. Use `--attach` to finish its tasks before retiring it. When a newer client detects a version mismatch it warns on stderr and leaves the existing worker running. Login startup and automatic connection are independent. The latter starts a missing process on demand, including after a crash.
 

@@ -244,9 +244,11 @@ export async function manage(args: string[]): Promise<void> {
   if (cmd === 'logs') {
     const filters = flags.map((s) => s.split('='));
     if (
-      filters.some(([k, v]) => !['taskId', 'sessionId', 'client', 'connectionId'].includes(k) || !v)
+      filters.some(
+        ([k, v]) => !['taskId', 'watchId', 'sessionId', 'client', 'connectionId'].includes(k) || !v
+      )
     )
-      throw Error('Expected taskId=, sessionId=, client= or connectionId=');
+      throw Error('Expected taskId=, watchId=, sessionId=, client= or connectionId=');
     const rows = [];
     for (const name of ['tasks', 'approvals']) {
       const file = join(getAaiHomeDir(), 'logs', profile, name + '.jsonl');

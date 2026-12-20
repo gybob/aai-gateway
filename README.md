@@ -133,6 +133,8 @@ Version 2 requires Node.js 20+. Use `session/new` to create a session, then pass
 
 On a compatible MCP Tasks connection the host follows the task. Other clients receive a `taskId`. Call `turn/wait` for completion or input, `turn/poll` for progress, and `turn/result` for repeatable reads. For parent review, create the Codex session with `approvalPolicy: "parent"` or use `reviewRoute: "parent"` for incoming requests. Even with `background: true` this returns a task ID and skips native forms. Answer `input_required` with `turn/respondPermission`. On a Tasks host, call `turn/watch` with the original `taskId` and `background: true`. A separate monitor completes on input or termination. Check the original task and watch again after approval. Automatic wake-up depends on the host.
 
+In a monitor result, `watchId` identifies the monitor. Use `observed.taskId` for approvals and results. If `watchMode` is `poll`, check `watchFallbackReason`. Trace a monitor with `aai-gateway service logs NAME watchId=ID`.
+
 On Unix with Node 22.13+, use `npx -y aai-gateway --connect` for a worker per MCP client name. Sessions with the same name reuse one process. Use different explicit names for stronger separation or `--connect work` to share intentionally. Run `aai-gateway service list` to see connections and task owners. After a crash, check `turn/list` and recreate monitors. The relay reconnects without replaying calls.
 
 Imported skills keep their original files. Choose native MCP tools or look up `app:<id>` and call `aai:exec` according to the local installation. Use one route per action. [Notifications and recovery](docs/architecture.md#async-tasks)

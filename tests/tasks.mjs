@@ -281,6 +281,12 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
   assert.equal(prompt.waitReason, 'input_required');
   const observed = await get(monitor.taskId);
   assert.equal(observed.status, 'completed');
+  assert.equal(observed.taskId, monitor.taskId);
+  assert.equal(observed.result.structuredContent.watchId, monitor.taskId);
+  assert.equal(observed.result.structuredContent.taskId, undefined);
+  assert.equal(observed.result.structuredContent.sessionId, undefined);
+  assert.deepEqual(JSON.parse(observed.result.content[0].text), observed.result.structuredContent);
+  await get(monitor.taskId);
   assert.equal(observed.result.structuredContent.observed.status, 'input_required');
   assert.equal(observed.result.structuredContent.observed.taskId, pid);
   assert.ok(!observed.inputRequests);
@@ -337,6 +343,47 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
   );
   const late = await call('turn/watch', { taskId: pid, background: true });
   assert.equal((await get(late.taskId)).status, 'completed');
+  for (const [background, capable, reason] of [
+    [false, true, 'background_not_requested'],
+    [true, false, 'tasks_capability_missing'],
+  ]) {
+    const fallback = await req(
+      'tools/call',
+      {
+        name: 'aai:exec',
+        arguments: { app: 'test-one', tool: 'turn/watch', args: { taskId: pid, background } },
+      },
+      capable
+    );
+    assert.equal(fallback.structuredContent.data.watchMode, 'poll');
+    assert.equal(fallback.structuredContent.data.watchFallbackReason, reason);
+    assert.deepEqual(JSON.parse(fallback.content[0].text), fallback.structuredContent);
+  }
+  const rows = readFileSync(join(env.AAI_HOME, 'logs', 'stdio-' + p.pid, 'tasks.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map(JSON.parse)
+    .filter((r) => r.watchId);
+  assert.ok(
+    rows.every((r) => r.taskId === pid && r.connectionId && r.client === 'offline' && !r.prompt)
+  );
+  const events = (id) => rows.filter((r) => r.watchId === id).map((r) => r.event);
+  assert.deepEqual(events(monitor.taskId), [
+    'watch_created',
+    'watch_completed',
+    'watch_notified',
+    'watch_result_read',
+  ]);
+  assert.deepEqual(events(cancelledWatch.taskId), [
+    'watch_created',
+    'watch_cancelled',
+    'watch_result_read',
+  ]);
+  assert.deepEqual(events(late.taskId), ['watch_created', 'watch_completed', 'watch_result_read']);
+  assert.equal(
+    rows.find((r) => r.watchId === monitor.taskId && r.event === 'watch_completed').observedStatus,
+    'input_required'
+  );
   assert.ok(
     notifications.some(
       (n) =>
@@ -383,8 +430,14 @@ test(
     await b.m.close();
     worker.kill('SIGKILL');
     await once(worker, 'exit');
-    await launch();
+    const second = await launch();
     const c = await connect();
+    const interrupted = () =>
+      JSON.parse(
+        spawnSync(process.execPath, [cli, 'service', 'status', 'check'], { env, encoding: 'utf8' })
+          .stdout
+      ).interruptedTasks;
+    assert.deepEqual(interrupted(), [incomplete.taskId]);
     const stale = await c.raw('turn/start', {
       sessionId: incomplete.sessionId,
       background: true,
@@ -410,9 +463,18 @@ test(
       sessionId: (await c.call('session/new', { cwd: env.HOME })).sessionId,
       prompt: [{ type: 'text', text: 'check partial progress' }],
     };
-    assert.equal((await c.raw('turn/resume', args)).structuredContent.success, false);
+    const invalid = await c.raw('turn/resume', args);
+    assert.equal(invalid.isError, true);
+    assert.equal(invalid.structuredContent.success, false);
+    assert.match(invalid.structuredContent.error, /reviewed=true/);
+    assert.doesNotMatch(
+      invalid.content[0].text,
+      /schema|validationErrors|check partial progress|[一-龥]/
+    );
+    assert.deepEqual(interrupted(), [incomplete.taskId]);
     const next = await c.call('turn/resume', { ...args, reviewed: true });
     assert.equal(next.resumedFrom, incomplete.taskId);
+    assert.deepEqual(interrupted(), []);
     assert.equal((await c.call('turn/wait', { taskId: next.taskId })).status, 'completed');
     assert.equal(
       (await c.raw('turn/resume', { ...args, reviewed: true })).structuredContent.success,
@@ -420,6 +482,23 @@ test(
     );
     assert.equal((await c.call('turn/wait', { taskId: incomplete.taskId })).waitReason, 'terminal');
     await c.m.close();
+    second.kill('SIGKILL');
+    await once(second, 'exit');
+    await launch();
+    const d = await connect();
+    assert.deepEqual(interrupted(), []);
+    assert.equal(
+      (await d.call('turn/result', { taskId: incomplete.taskId })).error.code,
+      'worker_interrupted'
+    );
+    const logs = readFileSync(join(env.AAI_HOME, 'logs', 'check', 'tasks.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map(JSON.parse)
+      .filter((r) => r.taskId === incomplete.taskId);
+    assert.equal(logs.filter((r) => r.event === 'worker_interrupted').length, 1);
+    assert.equal(logs.find((r) => r.event === 'task_resumed').resumedBy, next.taskId);
+    await d.m.close();
   }
 );
 
@@ -573,10 +652,9 @@ test(
       const [a, b, another] = clients;
       const failed = await a.start('partial');
       const sibling = await b.start('ask', { reviewRoute: 'parent' });
-      assert.equal(
-        (await b.call('turn/watch', { taskId: sibling.taskId, background: true })).watchMode,
-        'poll'
-      );
+      const fallback = await b.call('turn/watch', { taskId: sibling.taskId, background: true });
+      assert.equal(fallback.watchMode, 'poll');
+      assert.equal(fallback.watchFallbackReason, 'legacy_handshake');
       const input = await b.call('turn/wait', { taskId: sibling.taskId });
       assert.equal(
         (await another.call('turn/status', { taskId: failed.taskId })).status,

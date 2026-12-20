@@ -18,6 +18,7 @@ import { z } from 'zod/v4';
 
 import { shouldNotify, type TaskEvent } from '../core/task-events.js';
 import { getAcpExecutor } from '../executors/acp.js';
+import { audit } from '../utils/audit.js';
 
 type Data = Record<string, unknown>;
 type Message = Parameters<StdioServerTransport['send']>[0];
@@ -60,10 +61,10 @@ export function taskResult(t: Data): Data {
     ])
   );
   const error = t.error as Data | undefined;
+  const monitor = t.observed ? { watchId: t.taskId, observed: t.observed } : undefined;
   const result = {
-    content: [{ type: 'text', text: JSON.stringify(t.observed ?? t.content) }],
-    structuredContent: {
-      ...(t.observed ? { observed: t.observed } : {}),
+    content: [{ type: 'text', text: JSON.stringify(monitor ?? t.content) }],
+    structuredContent: monitor ?? {
       taskId: t.taskId,
       sessionId: t.sessionId,
       content: t.content,
@@ -131,11 +132,19 @@ export function installTasks(
         const id = params.taskId;
         const watch = transport.watches.get(id);
         if (watch) {
-          if (method === 'tasks/get') return taskResult(watch);
+          if (method === 'tasks/get') {
+            const result = taskResult(watch);
+            if (watch.status !== 'working' && !watch.read) {
+              watch.read = true;
+              transport.recordWatch(watch, 'watch_result_read');
+            }
+            return result;
+          }
           if (method !== 'tasks/cancel' || watch.status !== 'working')
             throw new ProtocolError(-32602, 'Monitor does not accept this operation');
           watch.status = 'cancelled';
           watch.lastUpdatedAt = new Date().toISOString();
+          transport.recordWatch(watch, 'watch_cancelled');
           await transport.notifyTask(id, watch);
           return { resultType: 'complete' };
         }
@@ -196,6 +205,24 @@ export class TaskTransport extends StdioServerTransport {
   client = 'unknown';
   readonly connectionId = randomUUID();
   readonly watches = new Map<string, Data>();
+  recordWatch(w: Data, event: string): void {
+    audit('tasks', {
+      event,
+      watchId: w.taskId,
+      taskId: w.source,
+      sessionId: w.sessionId,
+      app: w.app,
+      client: w.client,
+      connectionId: this.connectionId,
+      status: w.status,
+      observedStatus: (w.observed as Data | undefined)?.status,
+    });
+  }
+  disposeWatches(): void {
+    for (const w of this.watches.values())
+      if (w.status === 'working') this.recordWatch(w, 'watch_disconnected');
+    this.watches.clear();
+  }
   watch(source: Data, input: boolean): Data {
     const now = new Date().toISOString();
     for (const [id, w] of this.watches)
@@ -207,6 +234,8 @@ export class TaskTransport extends StdioServerTransport {
       taskId,
       sessionId: source.sessionId,
       source: source.taskId,
+      app: source.app,
+      client: this.client,
       input,
       status: 'working',
       createdAt: now,
@@ -215,6 +244,7 @@ export class TaskTransport extends StdioServerTransport {
       pollIntervalMs: 2000,
     };
     this.watches.set(taskId, watch);
+    this.recordWatch(watch, 'watch_created');
     this.updateWatch(watch, source);
     return watch;
   }
@@ -239,6 +269,7 @@ export class TaskTransport extends StdioServerTransport {
       content: [{ type: 'text', text: JSON.stringify(result) }],
       observed: result,
     });
+    this.recordWatch(w, 'watch_completed');
     return true;
   }
   private requested = new Map<string | number, string[]>();
@@ -363,6 +394,7 @@ export class TaskTransport extends StdioServerTransport {
         params: { ...data, _meta: { [subKey]: id } },
       });
       await this.send(notification);
+      if (this.watches.has(taskId)) this.recordWatch(t, 'watch_notified');
     }
   }
 }

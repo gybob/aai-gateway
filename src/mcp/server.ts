@@ -68,6 +68,7 @@ export class AaiGatewayServer {
     );
     const close = transport.onclose;
     transport.onclose = (): void => {
+      transport.disposeWatches();
       unsubscribe();
       if (active) this.servers.delete(active);
       close?.();
@@ -171,10 +172,33 @@ export class AaiGatewayServer {
             caller
           )
         );
+        if (payload.tool === 'turn/watch' && result.structuredContent?.success) {
+          const data = result.structuredContent.data as Record<string, unknown>;
+          const reason =
+            payload.args?.background !== true
+              ? 'background_not_requested'
+              : !modern
+                ? 'legacy_handshake'
+                : !hasTaskClientCapabilityV2({ _meta: ctx.mcpReq.envelope })
+                  ? 'tasks_capability_missing'
+                  : undefined;
+          if (reason && data?.watchMode === 'poll') {
+            const body = {
+              ...result.structuredContent,
+              data: { ...data, watchFallbackReason: reason },
+            };
+            return this.toCallToolResult({
+              ...result,
+              structuredContent: body,
+              text: JSON.stringify(body, null, 2),
+            });
+          }
+        }
         if (
-          payload.tool === 'turn/start' &&
           result.structuredContent?.success === false &&
-          result.structuredContent.code === 'session_not_found'
+          (payload.tool === 'turn/resume' ||
+            (payload.tool === 'turn/start' &&
+              result.structuredContent.code === 'session_not_found'))
         ) {
           return this.toCallToolResult({ ...result, isError: true });
         }

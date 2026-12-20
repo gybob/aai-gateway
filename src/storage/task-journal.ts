@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { retentionMs, terminal, type TaskStatus } from '../core/task-events.js';
 import type { AcpExecutor } from '../executors/acp.js';
+import { audit } from '../utils/audit.js';
 
 // The daemon owns this database exclusively. A worker restart invalidates ACP
 // session handles: preserve partial results and never replay a side effect.
@@ -38,6 +39,15 @@ export function startJournal(db: DatabaseSync, executor: AcpExecutor): () => voi
         },
       });
       save.run(t.taskId, now, JSON.stringify(t));
+      audit('tasks', {
+        event: 'worker_interrupted',
+        taskId: t.taskId,
+        sessionId: t.sessionId,
+        app: t.app,
+        status: t.status,
+        sequence: t.sequence,
+        errorCode: t.error.code,
+      });
     }
     executor.recovered.set(t.taskId, t);
   }

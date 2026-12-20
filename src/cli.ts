@@ -23,7 +23,7 @@ Usage:
   aai-gateway service list   List running local workers and connections
   aai-gateway service start|status|stop|restart|upgrade [NAME]   Default profile work
   aai-gateway service install|uninstall [NAME] [--dry-run]   Login startup
-  aai-gateway service logs NAME [taskId=ID] [sessionId=ID] [client=NAME] [connectionId=ID]
+  aai-gateway service logs NAME [taskId=ID] [watchId=ID] [sessionId=ID] [client=NAME] [connectionId=ID]
   aai-gateway --attach NAME  Connect stdio to that worker
   aai-gateway --version  Show version
   aai-gateway --help     Show help

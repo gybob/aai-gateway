@@ -172,6 +172,14 @@ function validateAcpArgs(appId: string, tool: string, args: Record<string, unkno
 
   const result = validateArgs(args, schema.inputSchema);
   if (!result.valid) {
+    if (tool === 'turn/resume') {
+      const fields = result.errors.map(({ path }) =>
+        path === 'reviewed' ? 'reviewed=true (after verifying side effects)' : path
+      );
+      throw new AaiError('INVALID_PARAMS', 'turn/resume: missing or invalid ' + fields.join(', '), {
+        code: 'invalid_params',
+      });
+    }
     const errorMessage = `参数校验失败 for '${tool}'\n${formatValidationErrors(result)}`;
     throw new AaiError('INVALID_PARAMS', errorMessage, {
       schema: toToolSchemaReference(schema),
@@ -404,11 +412,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         const sessionId = requireSessionId(args);
         if (this.sessionOwners.get(sessionId) !== appId || sessionId === old.sessionId)
           throw Error('Create a new session for recovery');
-        if (
-          [...this.promptTurns.values()].some((t) => t.resumedFrom === source) ||
-          [...this.recovered.values()].some((t) => t.resumedFrom === source)
-        )
-          throw Error('Task already resumed');
+        if (this.resumedTaskIds().has(source)) throw Error('Task already resumed');
         return { success: true, data: await this.handleTurnStartRequest(appId, args, source) };
       }
       if (operation === 'turn/start') {
@@ -837,6 +841,14 @@ export class AcpExecutor implements TaskCapableExecutor {
     };
     this.promptTurns.set(turnId, turn);
     this.publish(turn, 'created');
+    if (turn.resumedFrom)
+      audit('tasks', {
+        ...turn.owner,
+        event: 'task_resumed',
+        taskId: turn.resumedFrom,
+        resumedBy: turn.turnId,
+        app: turn.appId,
+      });
     this.bindMessageIdToTurn(sessionId, promptMessageId, turn);
 
     const activeTurnId = this.activeTurnIdsBySession.get(sessionId);
@@ -944,12 +956,20 @@ export class AcpExecutor implements TaskCapableExecutor {
   notificationOwner(id: string): string | undefined {
     return this.promptTurns.get(id)?.owner?.connectionId;
   }
+  private resumedTaskIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const tasks of [this.promptTurns, this.recovered])
+      for (const t of tasks.values()) if (typeof t.resumedFrom === 'string') ids.add(t.resumedFrom);
+    return ids;
+  }
+
   counts(): {
     tasks: number;
     active: number;
     interruptedTasks: string[];
     activeTasks: Record<string, unknown>[];
   } {
+    const resumed = this.resumedTaskIds();
     const activeTasks = [...this.promptTurns.values()]
       .filter((t) => !terminal(t.status))
       .map((t) => ({
@@ -963,7 +983,11 @@ export class AcpExecutor implements TaskCapableExecutor {
     return {
       tasks: this.promptTurns.size + this.recovered.size,
       interruptedTasks: [...this.recovered.values()]
-        .filter((t) => (t.error as GatewayTurnError | undefined)?.code === 'worker_interrupted')
+        .filter(
+          (t) =>
+            !resumed.has(String(t.taskId)) &&
+            (t.error as GatewayTurnError | undefined)?.code === 'worker_interrupted'
+        )
         .map((t) => String(t.taskId)),
       active: activeTasks.length,
       activeTasks,
