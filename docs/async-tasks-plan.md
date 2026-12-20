@@ -13,7 +13,7 @@ Baseline is GitHub main 5cca99b plus the uncommitted Codex adapter, error propag
 - [x] Keep imported skill files intact. Provide runtime guidance for direct MCP, gateway MCP and mixed installations. Verify import, repeated reads, source integrity and avoidance of duplicate tool calls.
 - [x] Synchronize English, Chinese, Japanese and Korean README instructions and architecture SVGs. Document opt-ins, privacy boundaries, compatibility, limits and recovery.
 - [x] Run typecheck, tests, lint, build, packaged stdio smoke tests and release checks. Review the diff and synchronize development version metadata.
-- [ ] Publish to npm and verify the registry. Deferred by request. Keep the work on a GitHub development branch without a release tag.
+- [x] Publish 2.0.0 to npm under the latest tag and verify the registry tarball and the unpinned npx command.
 
 ## Verification log
 
@@ -24,3 +24,9 @@ Baseline is GitHub main 5cca99b plus the uncommitted Codex adapter, error propag
 - A sample skill was imported and read repeatedly. The managed copy matched the original. The guidance covers direct, gateway and mixed tool installations. Choosing the route remains the host agent's decision.
 - Chromium rendered all four localized SVGs at 1280 by 508. Text bounds were checked against their containers.
 - SDK v2 raises the gateway runtime minimum to Node 20. The optional Unix worker uses Node 22.13+ with built-in SQLite. Worker profiles are owner-only local trust domains. Notifications are best effort. Partial checkpoints can be recovered after a crash, but in-flight commands are never relaunched.
+
+## Stable release verification
+
+- The npm `latest` tarball matched the uploaded 2.0.0 archive byte for byte. All six integration tests passed against a separate npm installation, including the downstream error data check.
+- Outside the checkout, `npx -y aai-gateway` reported 2.0.0. The Codex guide exposed `turn/wait`, `turn/result`, `background` and `approvalPolicy`. A live Codex turn completed with `end_turn` and returned the requested text through both wait and result.
+- A live sandbox command ran for 65 seconds under the auto approval policy. Repeated 30-second waits kept the same task ID until completion. The returned timestamps differed by exactly 65 seconds.
