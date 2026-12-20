@@ -341,6 +341,24 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
     (await get(finalWatch.taskId)).result.structuredContent.observed.status,
     'completed'
   );
+  for (const outputMode of ['none', 'final']) {
+    const sessionId = (await call('session/new', { cwd: env.HOME })).structuredContent.data
+      .sessionId;
+    const native = await call('turn/start', {
+      sessionId,
+      background: true,
+      outputMode,
+      prompt: [{ type: 'text', text: 'messages' }],
+    });
+    await call('turn/wait', { taskId: native.taskId, outputMode: 'none' });
+    const reply = await get(native.taskId);
+    assert.equal(reply.status, 'completed');
+    assert.equal(
+      reply.result.structuredContent.content?.[0].text,
+      outputMode === 'final' ? 'Final answer' : undefined
+    );
+    assert.doesNotMatch(JSON.stringify(reply), /Working/);
+  }
   const late = await call('turn/watch', { taskId: pid, background: true });
   assert.equal((await get(late.taskId)).status, 'completed');
   for (const [background, capable, reason] of [
@@ -703,3 +721,96 @@ test(
     }
   }
 );
+
+test('output selection keeps the full replay and does not invent missing message boundaries', async (t) => {
+  const { start, call, raw } = await client(t, fixture(t));
+  const { taskId } = await start('ok');
+  const waiting = await call('turn/wait', { taskId, outputMode: 'none', timeoutMs: 0 });
+  assert.equal(waiting.content, undefined);
+  assert.equal(waiting.result, undefined);
+  assert.deepEqual((await call('turn/result', { taskId, outputMode: 'final' })).content, []);
+  await call('turn/wait', { taskId });
+  const result = await call('turn/result', { taskId, outputMode: 'final' });
+  assert.equal(result.outputFallbackReason, 'message_boundaries_unavailable');
+  assert.equal(result.content[0].text, 'fixture ok');
+  assert.equal(result.result, undefined);
+  assert.equal(
+    (await raw('turn/result', { taskId, outputMode: 'invalid' })).structuredContent.success,
+    false
+  );
+  assert.equal((await call('turn/poll', { taskId, cursor: 0 })).content[0].text, 'fixture ok');
+});
+for (const method of ['resume', 'load'])
+  test(
+    'worker restores once via ' +
+      method +
+      ' before a new turn, retains selected output and forgets idle sessions',
+    {
+      skip:
+        process.platform === 'win32' ||
+        parseInt(process.versions.node) < 22 ||
+        /^22\.([0-9]|1[012])\./.test(process.versions.node),
+    },
+    async (t) => {
+      const env = { ...fixture(t), MOCK_RESTORE: method };
+      const service = (cmd) => {
+        const r = spawnSync(process.execPath, [cli, 'service', cmd, 'recover'], {
+          env,
+          encoding: 'utf8',
+        });
+        assert.equal(r.status, 0, r.stderr);
+        return JSON.parse(r.stdout);
+      };
+      const connect = () => client(t, env, ['--connect', 'recover']);
+      const a = await connect();
+      try {
+        const { sessionId, taskId } = await a.start('messages', { outputMode: 'final' });
+        const reply = await a.call('turn/wait', { taskId });
+        assert.equal(reply.content[0].text, 'Final answer');
+        assert.equal(reply.result, undefined);
+        assert.equal(
+          (await a.call('turn/result', { taskId, outputMode: 'full' })).content[0].text,
+          'Working...Final answer'
+        );
+        assert.equal((await a.call('session/status', { sessionId })).status, 'online');
+        await a.m.close();
+        assert.equal(service('stop').running, false);
+        const b = await connect();
+        try {
+          assert.equal((await b.call('session/list', {})).sessions[0].status, 'recoverable');
+          assert.equal((await b.call('turn/result', { taskId })).content[0].text, 'Final answer');
+          assert.equal((await b.call('session/list', {}, 'test-two')).sessions.length, 0);
+          assert.equal(
+            (await b.raw('session/resume', { sessionId }, 'test-two')).structuredContent.success,
+            false
+          );
+          const [next, restored] = await Promise.all([
+            b.call('turn/start', { sessionId, prompt: [{ type: 'text', text: 'ok' }] }),
+            b.call('session/resume', { sessionId }),
+          ]);
+          assert.equal(restored.status, 'online');
+          assert.equal(readFileSync(join(env.HOME, 'opened'), 'utf8'), 'session/' + method + '\n');
+          assert.equal(
+            (await b.raw('session/forget', { sessionId })).structuredContent.success,
+            false
+          );
+          assert.equal(
+            (await b.call('turn/wait', { taskId: next.taskId })).content[0].text,
+            'fixture ok'
+          );
+          assert.equal((await b.call('session/forget', { sessionId })).forgotten, true);
+          assert.equal(
+            (await b.raw('turn/start', { sessionId, prompt: [{ type: 'text', text: 'ok' }] }))
+              .structuredContent.code,
+            'session_not_found'
+          );
+          assert.equal((await b.call('turn/list', {})).tasks.length, 2);
+        } finally {
+          await b.m.close();
+        }
+      } finally {
+        await a.m.close();
+        service('stop');
+      }
+    }
+  );

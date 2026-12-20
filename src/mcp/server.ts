@@ -197,8 +197,11 @@ export class AaiGatewayServer {
         if (
           result.structuredContent?.success === false &&
           (payload.tool === 'turn/resume' ||
+            ['session/resume', 'session/status', 'session/forget'].includes(payload.tool) ||
             (payload.tool === 'turn/start' &&
-              result.structuredContent.code === 'session_not_found'))
+              ['session_not_found', 'session_restore_failed'].includes(
+                String(result.structuredContent.code)
+              )))
         ) {
           return this.toCallToolResult({ ...result, isError: true });
         }

@@ -11,6 +11,7 @@ import {
   type TaskStatus,
 } from '../core/task-events.js';
 import { AaiError } from '../errors/errors.js';
+import { SessionRegistry, recoveryMethod, type SessionRecord } from '../storage/acp-sessions.js';
 import type { AppCapabilities } from '../types/capabilities.js';
 import type {
   AcpAgentConfig,
@@ -87,6 +88,11 @@ interface PromptTurnState {
   trackedMessageIds: Set<string>;
   startedAt?: number;
   outputText: string;
+  outputMode?: 'none' | 'final' | 'full';
+  lastReplyId?: string;
+  lastReply?: AcpContentBlock[];
+  replyChars?: number;
+  finalPhase?: boolean;
   content: AcpContentBlock[];
   pendingContent: AcpContentBlock[];
   status: TaskStatus;
@@ -208,6 +214,8 @@ export class AcpExecutor implements TaskCapableExecutor {
   private coolingDown = new Set<string>();
   private changingModes = new Set<string>();
   private policies = new Map<string, string>();
+  readonly sessions = new SessionRegistry();
+  private restoring = new Map<string, Promise<void>>();
   private sessionOwners = new Map<string, string>();
   private requestId = 0;
   private turnCleanupInterval?: NodeJS.Timeout;
@@ -272,8 +280,41 @@ export class AcpExecutor implements TaskCapableExecutor {
         args = { ...args, turnId: args.taskId };
       }
       validateAcpArgs(appId, operation, args);
+      if (operation === 'turn/start') assertPromptInput(args);
       if (operation === 'session/new' && appId !== 'codex' && args.approvalPolicy !== undefined) {
         throw new AaiError('INVALID_PARAMS', 'approvalPolicy is only supported for Codex sessions');
+      }
+      if (operation === 'session/list')
+        return {
+          success: true,
+          data: { sessions: this.sessions.list(appId).map((r) => this.sessionStatus(r)) },
+        };
+      if (['session/status', 'session/forget', 'session/resume'].includes(operation)) {
+        const id = requireSessionId(args);
+        const record = this.sessions.get(id);
+        if (!record || record.app !== appId) throw this.sessionMissing();
+        if (operation === 'session/forget') {
+          if (
+            this.restoring.has(id) ||
+            this.changingModes.has(id) ||
+            this.activeTurnIdsBySession.has(id) ||
+            this.coolingDown.has(id) ||
+            this.queuedTurnIdsBySession.get(id)?.length
+          )
+            throw Error('Only an idle session can be forgotten');
+          this.sessions.forget(id);
+          this.sessionOwners.delete(id);
+          this.policies.delete(id);
+          audit('tasks', {
+            ...actor.getStore(),
+            event: 'session_forgotten',
+            app: appId,
+            sessionId: id,
+          });
+          return { success: true, data: { sessionId: id, forgotten: true } };
+        }
+        if (operation === 'session/resume') await this.restoreSession(record, config, true);
+        return { success: true, data: this.sessionStatus(this.sessions.get(id) ?? record) };
       }
       if (operation === 'turn/list') {
         const tasks = [...this.promptTurns.values()]
@@ -299,7 +340,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         ].includes(operation)
       ) {
         const id = requireTurnId(args);
-        const task = this.snapshot(id, operation === 'turn/result');
+        const task = this.snapshot(id, operation === 'turn/result', args.outputMode);
         if (!task || task.app !== appId) throw new Error('Unknown task for this app');
         if (operation === 'turn/watch') {
           const until = args.until ?? ['input_required', 'completed', 'failed', 'cancelled'];
@@ -333,7 +374,11 @@ export class AcpExecutor implements TaskCapableExecutor {
           if (operation === 'turn/wait')
             return {
               success: true,
-              data: { ...this.snapshot(id, true), waitReason: 'terminal', waitedMs: 0 },
+              data: {
+                ...this.snapshot(id, true, args.outputMode),
+                waitReason: 'terminal',
+                waitedMs: 0,
+              },
             };
           if (operation === 'turn/poll') {
             const saved = this.recovered.get(id)!;
@@ -355,8 +400,14 @@ export class AcpExecutor implements TaskCapableExecutor {
           }
           throw new Error('Archived task is no longer active');
         }
-      } else if (operation !== 'turn/start' && operation !== 'turn/resume') {
-        // Starting a replacement adapter cannot restore an old ACP session.
+      } else if (operation === 'turn/start' || operation === 'session/set_mode') {
+        const id = requireSessionId(args);
+        if (!this.sessionOwners.has(id)) {
+          const record = this.sessions.get(id);
+          if (!record || record.app !== appId) throw this.sessionMissing();
+          await this.restoreSession(record, config, false);
+        }
+      } else if (operation !== 'turn/resume') {
         await this.ensureInitialized(appId, config);
       }
 
@@ -599,6 +650,101 @@ export class AcpExecutor implements TaskCapableExecutor {
     };
   }
 
+  private sessionMissing(): AaiError {
+    return new AaiError(
+      'NOT_FOUND',
+      'Session not found or unavailable on this worker. Call session/new and use the new sessionId. No task was created.',
+      { code: 'session_not_found' }
+    );
+  }
+
+  private sessionStatus(r: SessionRecord): Record<string, unknown> {
+    const status =
+      this.sessionOwners.get(r.sessionId) === r.app
+        ? 'online'
+        : this.restoring.has(r.sessionId)
+          ? 'restoring'
+          : r.missing
+            ? 'missing'
+            : ['load', 'resume'].includes(r.recovery)
+              ? 'recoverable'
+              : 'unavailable';
+    return { ...r, status };
+  }
+
+  private async restoreSession(
+    r: SessionRecord,
+    config: AcpAgentConfig & AcpExecutorConfig,
+    explicit: boolean
+  ): Promise<void> {
+    const id = r.sessionId;
+    if (this.sessionOwners.get(id) === r.app) return;
+    const pending = this.restoring.get(id);
+    if (pending) return pending;
+    if (
+      r.recovery === 'external_config' ||
+      (!explicit && (r.recovery === 'unsupported' || r.missing))
+    )
+      throw this.sessionMissing();
+    const opening = this.openStoredSession(r, config);
+    this.restoring.set(id, opening);
+    try {
+      await opening;
+    } finally {
+      this.restoring.delete(id);
+    }
+  }
+
+  private async openStoredSession(
+    r: SessionRecord,
+    config: AcpAgentConfig & AcpExecutorConfig
+  ): Promise<void> {
+    const { app, sessionId, cwd, modeId } = r;
+    const log = { ...actor.getStore(), app, sessionId };
+    try {
+      const init = await this.ensureInitialized(app, config);
+      const method = recoveryMethod(init as Record<string, unknown>);
+      if (method !== 'resume' && method !== 'load') throw this.sessionMissing();
+      // No live owner is registered yet, so historical session/update events cannot enter a turn.
+      const opened = (await this.sendRequest(
+        app,
+        'session/' + method,
+        { sessionId, cwd, mcpServers: [] },
+        ACP_SESSION_TIMEOUT_MS
+      )) as { sessionId?: string; modes?: { currentModeId?: string } } | null;
+      if (opened?.sessionId !== undefined && opened.sessionId !== sessionId)
+        throw Error('Adapter returned a different session');
+      if (modeId && (app === 'codex' || opened?.modes?.currentModeId !== modeId))
+        await this.sendRequest(
+          app,
+          'session/set_mode',
+          { sessionId, modeId },
+          ACP_SESSION_TIMEOUT_MS
+        );
+      this.sessions.save({
+        ...r,
+        recovery: method,
+        missing: false,
+        lastUsedAt: new Date().toISOString(),
+      });
+      this.sessionOwners.set(sessionId, app);
+      if (r.approvalPolicy) this.policies.set(sessionId, r.approvalPolicy);
+      audit('tasks', { ...log, event: 'session_restored', method });
+    } catch (err) {
+      const data = err instanceof AaiError ? err.data : undefined;
+      const code = (data as { code?: string })?.code;
+      const missing = code === 'session_not_found' || code === 'thread_not_found';
+      if (missing) this.sessions.save({ ...r, missing: true });
+      audit('tasks', { ...log, event: 'session_restore_failed', missing });
+      throw new AaiError(
+        'EXECUTION_ERROR',
+        'Session recovery failed. No task was created. ' +
+          (err instanceof Error ? err.message : String(err)),
+        { code: missing ? 'session_not_found' : 'session_restore_failed', downstream: data }
+      );
+    }
+  }
+
   private async handleSessionNewRequest(
     appId: string,
     args: Record<string, unknown>
@@ -621,6 +767,9 @@ export class AcpExecutor implements TaskCapableExecutor {
       throw new AaiError('INTERNAL_ERROR', 'ACP session/new did not return a sessionId');
     }
 
+    const existing = this.sessions.get(sessionId);
+    if ((existing && existing.app !== appId) || this.restoring.has(sessionId))
+      throw Error('Duplicate registered session ID');
     // Never return a usable session until the requested review mode is acknowledged.
     if (appId === 'codex' && args.approvalPolicy !== undefined) {
       const modeId = CODEX_APPROVAL_MODES[args.approvalPolicy as keyof typeof CODEX_APPROVAL_MODES];
@@ -631,8 +780,23 @@ export class AcpExecutor implements TaskCapableExecutor {
         ACP_SESSION_TIMEOUT_MS
       );
     }
-    if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
-      throw new Error('Agent returned a duplicate session ID');
+
+    const now = new Date().toISOString();
+    const modeId = (created as { modes?: { currentModeId?: string } }).modes?.currentModeId;
+    this.sessions.save({
+      app: appId,
+      sessionId,
+      cwd: String(normalizedArgs.cwd),
+      createdAt: now,
+      lastUsedAt: now,
+      approvalPolicy: args.approvalPolicy as string | undefined,
+      modeId: args.approvalPolicy
+        ? CODEX_APPROVAL_MODES[args.approvalPolicy as keyof typeof CODEX_APPROVAL_MODES]
+        : modeId,
+      recovery: (normalizedArgs.mcpServers as unknown[]).length
+        ? 'external_config'
+        : recoveryMethod(this.states.get(appId)?.initializeResult),
+    });
     this.sessionOwners.set(sessionId, appId);
     if (appId === 'codex' && args.approvalPolicy)
       this.policies.set(sessionId, String(args.approvalPolicy));
@@ -666,6 +830,9 @@ export class AcpExecutor implements TaskCapableExecutor {
         sessionId,
         modeId === 'agent' ? 'auto' : modeId === 'workspace-write' ? 'parent' : 'read-only'
       );
+      const record = this.sessions.get(sessionId);
+      if (record)
+        this.sessions.save({ ...record, modeId, approvalPolicy: this.policies.get(sessionId) });
       return data;
     } finally {
       this.changingModes.delete(sessionId);
@@ -683,13 +850,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       'ACP turn/start requires args.sessionId. Call session/new first, then pass the returned sessionId to turn/start.'
     );
     const owner = this.sessionOwners.get(sessionId);
-    if (!owner) {
-      throw new AaiError(
-        'NOT_FOUND',
-        'Session not found on this worker. Call session/new and use the new sessionId. No task was created.',
-        { code: 'session_not_found' }
-      );
-    }
+    if (!owner) throw this.sessionMissing();
     if (owner !== appId) throw new Error('Session belongs to another app');
     const notify = delivery(args.notification);
     const requested = args.approvalPolicy;
@@ -704,13 +865,16 @@ export class AcpExecutor implements TaskCapableExecutor {
     if (requested !== undefined && requested !== this.policies.get(sessionId)) {
       await this.changeCodexMode(sessionId, CODEX_APPROVAL_MODES[requested]);
     }
+    const record = this.sessions.get(sessionId);
+    if (record) this.sessions.save({ ...record, lastUsedAt: new Date().toISOString() });
     return this.startPromptTurn(
       appId,
       sessionId,
       normalizePromptArgs(args, sessionId),
       notify,
       route,
-      resumedFrom
+      resumedFrom,
+      args.outputMode as PromptTurnState['outputMode']
     );
   }
 
@@ -810,7 +974,8 @@ export class AcpExecutor implements TaskCapableExecutor {
     params: Record<string, unknown>,
     notify: Delivery = { mode: 'auto' },
     reviewRoute: 'parent' | 'native' = 'native',
-    resumedFrom?: string
+    resumedFrom?: string,
+    outputMode?: PromptTurnState['outputMode']
   ): Promise<unknown> {
     const turnId = randomUUID();
     const promptMessageId = requireMessageId(params);
@@ -821,6 +986,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       promptMessageId,
       trackedMessageIds: new Set([promptMessageId]),
       outputText: '',
+      outputMode,
       content: [],
       pendingContent: [],
       status: 'working',
@@ -920,6 +1086,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       taskId: turn.turnId,
       turnId: turn.turnId,
       sessionId: turn.sessionId,
+      ...(turn.outputMode ? { outputMode: turn.outputMode } : {}),
       ...(turn.reviewRoute ? { reviewRoute: turn.reviewRoute } : {}),
       ...(turn.resumedFrom ? { resumedFrom: turn.resumedFrom } : {}),
       ...(turn.reviewTimeouts ? { reviewTimeouts: turn.reviewTimeouts } : {}),
@@ -949,7 +1116,8 @@ export class AcpExecutor implements TaskCapableExecutor {
 
   private summaryFromArchive(t: Record<string, unknown>): Record<string, unknown> {
     const summary = { ...t };
-    for (const key of ['content', 'result', 'deltas', 'pendingContent']) delete summary[key];
+    for (const key of ['content', 'result', 'deltas', 'pendingContent', 'lastReply'])
+      delete summary[key];
     return summary;
   }
 
@@ -1002,31 +1170,39 @@ export class AcpExecutor implements TaskCapableExecutor {
       content: t.content,
       deltas: t.deltas,
       pendingContent: t.pendingContent,
+      lastReply: t.lastReply,
     };
   }
 
-  snapshot(id: string, full = false): Record<string, unknown> | undefined {
+  snapshot(id: string, full = false, override?: unknown): Record<string, unknown> | undefined {
     const t = this.promptTurns.get(id);
-    if (!t) {
-      const archived = this.recovered.get(id);
-      return archived
-        ? full
-          ? {
-              ...this.summaryFromArchive(archived),
-              content: archived.content,
-              result: { content: archived.content },
-            }
-          : this.summaryFromArchive(archived)
-        : undefined;
+    const stored = t ?? this.recovered.get(id);
+    if (!stored) return;
+    const summary: Record<string, unknown> = t
+      ? {
+          ...this.summary(t),
+          ...(t.permissionRequests?.length
+            ? { permissionRequests: structuredClone(t.permissionRequests) }
+            : {}),
+        }
+      : this.summaryFromArchive(stored as Record<string, unknown>);
+    if (!full) return summary;
+    const mode = override ?? stored.outputMode ?? 'full';
+    if (override !== undefined) summary.outputMode = mode;
+    if (mode === 'none') return summary;
+    const blocks = (stored.content ?? []) as AcpContentBlock[];
+    if (mode === 'final') {
+      if (stored.status !== 'completed') return { ...summary, content: [] };
+      const last = stored.lastReply as AcpContentBlock[] | undefined;
+      if (last?.length) return { ...summary, content: structuredClone(last) };
+      return {
+        ...summary,
+        content: structuredClone(blocks),
+        outputFallbackReason: 'message_boundaries_unavailable',
+      };
     }
-    const content = full ? t.content.map((b) => ({ ...b })) : [];
-    return {
-      ...this.summary(t),
-      ...(full ? { content, result: { content } } : {}),
-      ...(t.permissionRequests?.length
-        ? { permissionRequests: structuredClone(t.permissionRequests) }
-        : {}),
-    };
+    const content = blocks.map((b) => ({ ...b }));
+    return { ...summary, content, result: { content } };
   }
 
   private waitForPromptTurn(
@@ -1058,7 +1234,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     const read = (): Record<string, unknown> | undefined =>
       keyOnly
         ? {
-            ...this.snapshot(turnId, true),
+            ...this.snapshot(turnId, true, args.outputMode),
             waitReason: terminal(turn.status)
               ? 'terminal'
               : turn.status === 'input_required'
@@ -1513,6 +1689,7 @@ export class AcpExecutor implements TaskCapableExecutor {
 
     let contentChanged = false;
     if (content.length > 0) {
+      this.trackReply(turn, params, updateMessageId, content);
       contentChanged = this.appendPromptTurnContent(turn, content) || contentChanged;
     }
 
@@ -1528,6 +1705,51 @@ export class AcpExecutor implements TaskCapableExecutor {
         this.publish(turn, 'progress');
       }
       this.notifyPromptTurnWaiters(turn);
+    }
+  }
+
+  // Track ACP message boundaries independently of the legacy concatenated stream.
+  private trackReply(
+    turn: PromptTurnState,
+    params: unknown,
+    id: string | undefined,
+    content: AcpContentBlock[]
+  ): void {
+    const update = (
+      params as { update?: { sessionUpdate?: string; _meta?: Record<string, unknown> } }
+    ).update;
+    if (update?.sessionUpdate !== 'agent_message_chunk') return;
+    const phase = update._meta?.phase;
+    if (phase === 'commentary') return;
+    if (turn.finalPhase && phase !== 'final_answer' && id !== turn.lastReplyId) return;
+    if (!id && phase !== 'final_answer') {
+      turn.lastReply = undefined;
+      turn.lastReplyId = undefined;
+      return;
+    }
+    if (
+      !turn.lastReply ||
+      turn.lastReplyId !== id ||
+      (phase === 'final_answer' && !turn.finalPhase)
+    ) {
+      turn.lastReply = [];
+      turn.lastReplyId = id;
+      turn.replyChars = 0;
+    }
+    if (phase === 'final_answer') turn.finalPhase = true;
+    for (const block of content) {
+      if (block.type === 'text' && typeof block.text === 'string') {
+        // Some adapters resend a complete message after streaming its pieces.
+        const previous = turn.lastReply.length === 1 ? turn.lastReply[0].text : undefined;
+        const delta =
+          typeof previous === 'string' && block.text.startsWith(previous) && previous.length > 1
+            ? block.text.slice(previous.length)
+            : block.text;
+        const text = delta.slice(0, ACP_MAX_OUTPUT_CHARS - (turn.replyChars ?? 0));
+        if (text.length < delta.length) turn.truncated = true;
+        turn.replyChars = (turn.replyChars ?? 0) + text.length;
+        appendAccumulatedContentBlock(turn.lastReply, { ...block, text });
+      } else appendAccumulatedContentBlock(turn.lastReply, block);
     }
   }
 

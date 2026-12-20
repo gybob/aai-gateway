@@ -7,6 +7,7 @@ import { Gateway } from './core/gateway.js';
 import { importMcpServer } from './core/importer.js';
 import { buildGatewayToolDefinitions } from './core/tool-definitions.js';
 import { appId, descriptor } from './discovery/descriptors/codex-agent.js';
+import { AaiError } from './errors/errors.js';
 import { AcpExecutor } from './executors/acp.js';
 import {
   generateAppGuideMarkdown,
@@ -291,6 +292,84 @@ describe('Codex session approvals', () => {
     });
   });
 
+  it('restores parent mode before acceptance and keeps failed opens retryable', async () => {
+    const { executor, send, run } = setup();
+    executor.sessions.save({
+      app: 'codex',
+      sessionId: 's',
+      cwd: '/tmp',
+      modeId: 'workspace-write',
+      approvalPolicy: 'parent',
+      createdAt: 'then',
+      lastUsedAt: 'then',
+      recovery: 'resume',
+    });
+    Object.assign(executor, {
+      ensureInitialized: vi
+        .fn()
+        .mockResolvedValue({ agentCapabilities: { sessionCapabilities: { resume: {} } } }),
+    });
+    send
+      .mockReset()
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(Error('mode refused'))
+      .mockResolvedValue({});
+    expect(
+      await run('turn/start', { sessionId: 's', prompt: [{ type: 'text', text: 'never' }] })
+    ).toMatchObject({ success: false, code: 'session_restore_failed' });
+    expect(executor.counts().tasks).toBe(0);
+    expect(await run('session/status', { sessionId: 's' })).toMatchObject({
+      data: { status: 'recoverable' },
+    });
+    expect(await run('session/resume', { sessionId: 's' })).toMatchObject({
+      success: true,
+      data: { status: 'online', approvalPolicy: 'parent' },
+    });
+    expect(send.mock.calls.map((c) => c[1])).toEqual([
+      'session/resume',
+      'session/set_mode',
+      'session/resume',
+      'session/set_mode',
+    ]);
+    expect(send.mock.calls[3][2]).toEqual({ sessionId: 's', modeId: 'workspace-write' });
+  });
+  it('keeps missing histories distinct from temporary failures without running a prompt', async () => {
+    const { executor, send, run } = setup();
+    executor.sessions.save({
+      app: 'codex',
+      sessionId: 's',
+      cwd: '/tmp',
+      createdAt: 'then',
+      lastUsedAt: 'then',
+      recovery: 'resume',
+    });
+    Object.assign(executor, {
+      ensureInitialized: vi
+        .fn()
+        .mockResolvedValue({ agentCapabilities: { sessionCapabilities: { resume: {} } } }),
+    });
+    send
+      .mockReset()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new AaiError('NOT_FOUND', 'gone', { code: 'session_not_found' }));
+    for (const code of ['session_restore_failed', 'session_not_found', 'session_not_found']) {
+      expect(
+        await run('turn/start', { sessionId: 's', prompt: [{ type: 'text', text: 'never' }] })
+      ).toMatchObject({ success: false, code });
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(executor.counts().tasks).toBe(0);
+    expect(await run('session/status', { sessionId: 's' })).toMatchObject({
+      data: { status: 'missing' },
+    });
+  });
+  it('does not persist custom server secrets or restore with a different server list', async () => {
+    const { executor, run } = setup();
+    await run('session/new', { cwd: '/tmp', mcpServers: [{ token: 'custom-secret' }] });
+    expect(JSON.stringify(executor.sessions.list('codex'))).not.toContain('custom-secret');
+    expect(executor.sessions.get('s')?.recovery).toBe('external_config');
+  });
+
   it('rejects a stale Codex session before adapter startup, mode changes or task creation', async () => {
     const { run, send, executor } = setup();
     const emit = vi.fn();
@@ -513,6 +592,33 @@ describe('ACP prompt polling aggregation', () => {
       state: 'running',
       content: [],
     });
+  });
+
+  it('selects a phased answer and ignores repeated snapshots and later commentary', () => {
+    const executor = new AcpExecutor();
+    const turn = createTurn({ turnId: 'phase', sessionId: 'session' });
+    executor['promptTurns'].set(turn.turnId, turn);
+    executor['activeTurnIdsBySession'].set(turn.sessionId, turn.turnId);
+    for (const [phase, text] of [
+      ['commentary', 'working'],
+      ['final_answer', 'Final '],
+      ['final_answer', 'answer'],
+      ['final_answer', 'Final answer'],
+      ['commentary', 'done'],
+    ]) {
+      executor['capturePromptUpdate'](turn.sessionId, {
+        sessionId: turn.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          _meta: { phase },
+          content: { type: 'text', text },
+        },
+      });
+    }
+    turn.status = 'completed';
+    expect(executor.snapshot(turn.turnId, true, 'final')?.content).toEqual([
+      { type: 'text', text: 'Final answer' },
+    ]);
   });
 
   it('ignores downstream failed then working status flips for turn completion', () => {
@@ -877,10 +983,10 @@ describe('Gateway progressive disclosure schemas', () => {
       'Execute any AAI tool action. Read the guide first (call app:*, mcp:import, skill:import, or search:discover) — it contains the required schema and parameters.'
     );
     expect(byName.get('mcp:import')?.description).toBe(
-      'Import an MCP server as a GLOBAL app (visible to all projects). For project-level MCP, use your agent\'s native config instead (e.g. .mcp.json, .cursor/mcp.json). Call this first to get the import guide. Never ask the user for API keys or secrets in chat.'
+      "Import an MCP server as a GLOBAL app (visible to all projects). For project-level MCP, use your agent's native config instead (e.g. .mcp.json, .cursor/mcp.json). Call this first to get the import guide. Never ask the user for API keys or secrets in chat."
     );
     expect(byName.get('skill:import')?.description).toBe(
-      'Import a local skill as a GLOBAL app (visible to all projects). For project-level skills, use your agent\'s native skill directory instead (e.g. .claude/skills/). Call this first to get the import guide.'
+      "Import a local skill as a GLOBAL app (visible to all projects). For project-level skills, use your agent's native skill directory instead (e.g. .claude/skills/). Call this first to get the import guide."
     );
     expect(byName.get('search:discover')?.description).toBe(
       "Find and install new tools. Call this when: 1. The user explicitly asks to search for or install tools. 2. The user's request cannot be fulfilled by any currently available tool — proactively suggest and search for a suitable tool. Before searching, check listAllAaiApps first — the user may already have the app imported (possibly disabled)."

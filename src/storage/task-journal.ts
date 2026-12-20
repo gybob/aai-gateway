@@ -10,6 +10,7 @@ export function startJournal(db: DatabaseSync, executor: AcpExecutor): () => voi
   db.exec(`CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, changed INTEGER, body TEXT);
  CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, task TEXT, body TEXT);
  CREATE INDEX IF NOT EXISTS by_task ON events(task);`);
+  executor.sessions.attach(db);
   const save = db.prepare('INSERT OR REPLACE INTO snapshots VALUES (?,?,?)');
   const append = db.prepare('INSERT INTO events VALUES (?,?,?)');
   const prune = (): void => {
@@ -69,6 +70,7 @@ export function startJournal(db: DatabaseSync, executor: AcpExecutor): () => voi
   return () => {
     clearInterval(timer);
     unsubscribe();
+    executor.sessions.detach();
     db.close();
   };
 }

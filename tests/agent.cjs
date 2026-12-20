@@ -6,13 +6,62 @@ require('readline')
   .on('line', (line) => {
     const { id, method, params, result } = JSON.parse(line);
     if (method === 'initialize')
-      send({ id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: {} } } });
-    else if (method === 'session/new')
+      send({
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            promptCapabilities: {},
+            ...(process.env.MOCK_RESTORE === 'load'
+              ? { loadSession: true }
+              : process.env.MOCK_RESTORE === 'resume'
+                ? { sessionCapabilities: { resume: {} } }
+                : {}),
+          },
+        },
+      });
+    else if (method === 'session/resume' || method === 'session/load') {
+      require('node:fs').appendFileSync(process.env.HOME + '/opened', method + '\n');
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'old',
+            content: { type: 'text', text: 'previous session' },
+          },
+        },
+      });
+      setTimeout(() => send({ id, result: {} }), 100);
+    } else if (method === 'session/new')
       send({ id, result: { sessionId: require('node:crypto').randomUUID() } });
     else if (method === 'session/prompt') {
       prompt = id;
       const { sessionId } = params;
       const text = params.prompt[0].text;
+      if (text === 'messages') {
+        for (const [messageId, part] of [
+          ['progress', 'Working...'],
+          ['answer', 'Final '],
+          ['answer', 'answer'],
+        ])
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId,
+                content: { type: 'text', text: part },
+              },
+            },
+          });
+        return send({
+          id,
+          result: { stopReason: 'end_turn', content: [{ type: 'text', text: 'Final answer' }] },
+        });
+      }
       if (text === 'ask')
         return setTimeout(
           () =>

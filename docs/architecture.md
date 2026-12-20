@@ -315,10 +315,28 @@ Two directories:
 
 Version 2 runs on Node 20+ and keeps the v1 SDK for downstream MCP clients. The inbound v2 SDK accepts legacy stdio handshakes and the 2026-07-28 per-request envelope. The asynchronous API covers ACP turns, including Codex, Claude and OpenCode. Imported MCP tools and skill reads keep their existing synchronous contracts.
 
+### Session recovery and output selection (2.3)
+
+A named worker stores session IDs, app, cwd, timestamps, recovery capability and mode in its own SQLite database. Use the same profile and adapter account after restart. Plain stdio keeps this registry only in memory. Sessions created before 2.3 have no registration. Sessions with custom MCP server definitions require a new session because the registry omits server configuration and credentials.
+
+Call `session/list` with `{}` for the app. Pass `{"sessionId":"…"}` to `session/status`, `session/resume` or `session/forget`. The latter removes only an idle registration. Task history and the adapter's conversation are retained independently. Registrations remain until forgotten.
+
+On the first new prompt the worker coalesces concurrent opens, prefers ACP session/resume and uses session/load only for load-only agents. Historical updates are ignored. The saved approval mode must be accepted before task creation. A recoverable status describes eligibility. Missing history or a temporary adapter failure can still prevent reopening. Inspect `session_not_found` or `session_restore_failed` and retry explicit resume after fixing the cause. No task is created on a failed open. Session recovery never replays a prompt. The separate turn/resume workflow for interrupted work still requires review and a new session.
+
+Set `outputMode` on turn/start or turn/resume to select a default for native MCP task results, turn/result and turn/wait. Override it per read. Incremental turn/poll is unchanged.
+
+| Mode | Returned body |
+| --- | --- |
+| full (default) | Complete accumulated output and legacy result.content alias |
+| final | Last assistant message after successful completion, no duplicate alias. Empty until completion or on failure. Use full for partial output. |
+| none | Status, errors and pending permissions without the body |
+
+The gateway tracks final_answer phase metadata and agent_message_chunk IDs separately from complete output. When boundaries are unavailable, including older snapshots, final returns the accumulated body with `outputFallbackReason: "message_boundaries_unavailable"`. Use `{"app":"codex","tool":"turn/wait","args":{"taskId":"…","outputMode":"none"}}` followed by `{"app":"codex","tool":"turn/result","args":{"taskId":"…","outputMode":"final"}}`.
+
 ### Start and observe
 
 1. Call `aai:exec` with `{"app":"codex","tool":"session/new","args":{"cwd":"/absolute/project","approvalPolicy":"parent"}}`. Omit the Codex-only policy to keep the adapter default. `auto` selects `agent` and `parent` selects `workspace-write`. Use `session/set_mode` between turns only.
-2. Call `turn/start` with that session ID and an ACP prompt array. If this worker has no live registration for the session, the call immediately returns `isError: true` with `code: "session_not_found"` and no task ID, even for background requests. Check existing tasks before starting a new session with `session/new`. Different sessions run concurrently. Turns on the same session queue in order.
+2. Call `turn/start` with that session ID and an ACP prompt array. The worker first reopens an eligible registration on demand. If this worker has no registration for the session, the call immediately returns `isError: true` with `code: "session_not_found"` and no task ID, even for background requests. Check existing tasks before starting a new session with `session/new`. Different sessions run concurrently. Turns on the same session queue in order.
 3. For a normal tool response, retain the returned `taskId`. The legacy alias `turnId` still works. The table below lists the `tool` and `args` fields for subsequent `aai:exec` calls with the same `app`.
 
 | Tool | Arguments | Effect |
@@ -376,7 +394,7 @@ The --connect relay restores the stdio connection after unexpected worker loss. 
 
 For manual operation run `aai-gateway --daemon work` as a separate supervised process. Configure each trusted MCP client with command `aai-gateway` and arguments `["--attach","work"]`. Use separate profiles for independent task namespaces. A profile shares tasks and approval authority among clients with access to that OS account. It is not a multi-tenant authentication system. App configuration is still shared. A worker uses the environment present at startup.
 
-The owner-only directory `~/.aai-gateway/workers/work/` contains a Unix socket and a SQLite task journal. Output may contain sensitive data. The journal records events and snapshots, coalescing progress at one-second intervals. Completed turns expire after seven days with hourly cleanup. Client disconnect leaves the worker running. A worker crash loses live ACP sessions. On restart, unfinished checkpoints become `failed` with `worker_interrupted`. Inspect partial output and external effects before starting a new session. Commands are never automatically replayed. Use `turn/list` and `turn/result` after reconnect. Default stdio mode has no persistent task journal and stops with its client.
+The owner-only directory `~/.aai-gateway/workers/work/` contains a Unix socket and a SQLite task journal. Output may contain sensitive data. The journal records events and snapshots, coalescing progress at one-second intervals. Completed turns expire after seven days with hourly cleanup. Client disconnect leaves the worker running. A worker crash closes live ACP connections. Session registrations persist. On restart, unfinished checkpoints become `failed` with `worker_interrupted`. Inspect partial output and external effects before starting a new session. Commands are never automatically replayed. Use `turn/list` and `turn/result` after reconnect. Default stdio mode has no persistent task journal and stops with its client.
 
 ### Service operations
 

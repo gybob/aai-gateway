@@ -39,7 +39,15 @@ const route = {
   description:
     'parent uses a task handle and notifications, avoiding native permission forms. native allows MCP forms.',
 };
+const outputMode = {
+  type: 'string',
+  enum: ['full', 'final', 'none'],
+  description:
+    'full (default) returns all content. final returns the last assistant message on completion. none omits output.',
+};
 const taskFields = {
+  outputMode,
+  outputFallbackReason: { type: 'string' },
   reviewRoute: route,
   resumedFrom: { type: 'string' },
   reviewTimeouts: { type: 'integer' },
@@ -118,6 +126,7 @@ const turnTools: ToolSchema[] = [
       required: ['taskId', 'reviewed', 'sessionId', 'prompt'],
       properties: {
         taskId: { type: 'string' },
+        outputMode,
         reviewed: { type: 'boolean', const: true },
         sessionId: { type: 'string' },
         prompt: { type: 'array' },
@@ -146,6 +155,7 @@ const turnTools: ToolSchema[] = [
             properties: {
               taskId: { type: 'string' },
               turnId: { type: 'string' },
+              ...(['wait', 'result'].includes(method) ? { outputMode } : {}),
               ...(method === 'wait' ? { timeoutMs: waitMs } : {}),
             },
           }),
@@ -167,6 +177,7 @@ const turnTools: ToolSchema[] = [
           type: 'string',
           description: 'The session ID returned by session/new.',
         },
+        outputMode,
         reviewRoute: route,
         background: { type: 'boolean', description: 'Request an MCP task when supported.' },
         notification: {
@@ -421,7 +432,23 @@ export const CODEX_APPROVAL_MODES = {
   parent: 'workspace-write',
 } as const;
 
-export const ACP_TOOL_SCHEMAS: ToolSchema[] = [session, ...turnTools];
+const sessionTools: ToolSchema[] = ['list', 'status', 'resume', 'forget'].map((method, i) => ({
+  name: 'session/' + method,
+  description: [
+    'List registered sessions on this worker for this app.',
+    'Check whether a registered session is online or recoverable.',
+    'Reopen a registered session without replaying a prompt. turn/start also restores it automatically.',
+    'Forget an idle registration on this worker. The adapter history is retained.',
+  ][i],
+  inputSchema: {
+    type: 'object',
+    ...(method === 'list'
+      ? { properties: {} }
+      : { required: ['sessionId'], properties: { sessionId: { type: 'string', minLength: 1 } } }),
+  },
+  outputSchema: { type: 'object' },
+}));
+export const ACP_TOOL_SCHEMAS: ToolSchema[] = [session, ...sessionTools, ...turnTools];
 const codexSession: ToolSchema = {
   ...session,
   description:
@@ -460,6 +487,7 @@ const codexMode: ToolSchema = {
 const codexTools: ToolSchema[] = [
   codexSession,
   codexMode,
+  ...sessionTools,
   ...turnTools.map((tool) =>
     tool.name !== 'turn/start'
       ? tool

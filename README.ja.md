@@ -124,6 +124,7 @@ openclaw plugins install openclaw-aai-gateway-plugin
   "tool": "turn/start",
   "args": {
     "sessionId": "<sessionId>",
+    "outputMode": "final",
     "prompt": [{ "type": "text", "text": "テストを実行して失敗の原因をまとめてください。" }],
     "background": true,
     "notification": { "mode": "auto" }
@@ -134,6 +135,10 @@ openclaw plugins install openclaw-aai-gateway-plugin
 MCP Tasks 対応クライアントはタスクを自動で追跡します。ほかのクライアントでは返された `taskId` を使い、`turn/wait` で完了や入力を待ち、`turn/poll` で進捗を取得し、`turn/result` で結果を再取得できます。Codex のセッションで `approvalPolicy: "parent"` を選ぶか、受信した承認要求に `reviewRoute: "parent"` を指定します。`background: true` でもタスク ID が返り、確認画面は開きません。`input_required` には `turn/respondPermission` で応答します。MCP Tasks 対応ホストでは元の `taskId` と `background: true` を指定して `turn/watch` を呼びます。入力待ちまたは終了時に監視タスクが完了します。元の状態を確認し、承認後に必要なら再登録します。自動再開はホストに依存します。
 
 監視結果の `watchId` は監視タスクの ID です。承認と結果の取得には元の `observed.taskId` を使います。`watchMode=poll` の場合は `watchFallbackReason` で理由を確認できます。`aai-gateway service logs NAME watchId=ID` で監視ログを確認できます。
+
+最後の回答だけを取得するには `turn/start` または `turn/result` に `outputMode: "final"` を指定します。`turn/wait` の `"none"` は本文を省きます。既定値は `"full"` です。メッセージの境界が不明な場合、`final` は全文と `outputFallbackReason` を返します。
+
+2.3 以降に登録したセッションは、同じワーカーで元の `sessionId` を使って `turn/start` を呼ぶと、対応アダプターで自動復元されます。`session/list` と `session/status` で登録を確認し、`session/resume` で復元、`session/forget` で待機中の登録を削除できます。中断した作業は自動再実行されません。
 
 Unix と Node.js 22.13 以上では `npx -y aai-gateway --connect` で MCP クライアント名ごとにサービスを分離します。同名のセッションはサービスを共有します。さらに分離する場合は別々の名前を指定し、共有する場合のみ同じ `--connect work` を使います。`aai-gateway service list` で接続とタスクの所有者を確認できます。障害後は呼び出しを再実行せずに再接続します。`turn/list` で中断状態を確認して監視を再登録してください。
 

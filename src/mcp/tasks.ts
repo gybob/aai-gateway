@@ -63,11 +63,12 @@ export function taskResult(t: Data): Data {
   const error = t.error as Data | undefined;
   const monitor = t.observed ? { watchId: t.taskId, observed: t.observed } : undefined;
   const result = {
-    content: [{ type: 'text', text: JSON.stringify(monitor ?? t.content) }],
+    content: [{ type: 'text', text: JSON.stringify(monitor ?? t.content ?? []) }],
     structuredContent: monitor ?? {
       taskId: t.taskId,
       sessionId: t.sessionId,
-      content: t.content,
+      ...(t.content ? { content: t.content } : {}),
+      ...(t.outputFallbackReason ? { outputFallbackReason: t.outputFallbackReason } : {}),
       stopReason: t.stopReason ?? null,
       truncated: t.truncated ?? false,
     },

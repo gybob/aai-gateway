@@ -37,7 +37,7 @@
     <rect x="52" y="347" width="788" height="44" rx="8" fill="#f5f5f5" stroke="#343a43" stroke-width="1.4"/>
     <text x="446" y="375" font-size="17" font-weight="400" fill="#1c1d20">実行管理 · MCP、スキル、ACP の各アダプター</text>
     <rect x="852" y="347" width="376" height="44" rx="8" fill="#f5f5f5" stroke="#343a43" stroke-width="1.4"/>
-    <text x="1040" y="375" font-size="17" font-weight="400" fill="#1c1d20">任意の SQLite タスク履歴</text>
+    <text x="1040" y="375" font-size="17" font-weight="400" fill="#1c1d20">SQLite タスクとセッション</text>
     <path d="M 634 417 h 12 l -6 10 z" fill="#707782"/>
     <rect x="83" y="434" width="352" height="62" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
     <text x="259" y="460" font-size="20" font-weight="600" fill="#1c1d20">MCP サーバー</text>
