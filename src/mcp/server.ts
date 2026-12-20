@@ -18,6 +18,7 @@ import { Gateway, type GatewayTextResult } from '../core/gateway.js';
 import { normalizeArgumentsWithSchema } from '../core/parsers.js';
 import { AaiError } from '../errors/errors.js';
 import { getAcpExecutor } from '../executors/acp.js';
+import { actor } from '../utils/audit.js';
 import { logger } from '../utils/logger.js';
 import { AAI_GATEWAY_NAME, AAI_GATEWAY_VERSION } from '../version.js';
 
@@ -116,6 +117,7 @@ export class AaiGatewayServer {
   // ============================================================
 
   private setupHandlers(server: Server, transport: TaskTransport, modern: boolean): void {
+    const connectionId = transport.connectionId;
     const callerFor = (
       envelope?: Record<string, unknown>
     ): ReturnType<Gateway['createCallerContext']> =>
@@ -126,7 +128,10 @@ export class AaiGatewayServer {
       );
     if (modern)
       installTasks(server, async (app, tool, args, env) => {
-        const response = await this.gateway.handleExec('task', app, tool, args, callerFor(env));
+        const caller = callerFor(env);
+        const response = await actor.run({ connectionId, client: caller.id, via: 'form' }, () =>
+          this.gateway.handleExec('task', app, tool, args, caller)
+        );
         const body = response.structuredContent;
         if (!body?.success)
           throw new ProtocolError(-32602, String(body?.error ?? 'Task unavailable'));
@@ -157,23 +162,28 @@ export class AaiGatewayServer {
       // aai:exec → dispatch
       if (name === 'aai:exec') {
         const payload = args as { app?: string; tool: string; args?: Record<string, unknown> };
-        const result = await this.gateway.handleExec(
-          ctx.mcpReq.id,
-          payload.app,
-          payload.tool,
-          payload.args ?? {},
-          caller
+        const result = await actor.run({ connectionId, client: caller.id, via: 'tool' }, () =>
+          this.gateway.handleExec(
+            ctx.mcpReq.id,
+            payload.app,
+            payload.tool,
+            payload.args ?? {},
+            caller
+          )
         );
         if (['turn/status', 'turn/result', 'turn/wait', 'turn/poll'].includes(payload.tool)) {
           const id = (result.structuredContent?.data as Record<string, unknown>)?.taskId;
           if (typeof id === 'string') transport.allow(id);
         }
-        if (payload.tool === 'turn/start') {
+        if (['turn/start', 'turn/resume', 'turn/takeover'].includes(payload.tool)) {
           const id = (result.structuredContent?.data as Record<string, unknown>)?.taskId;
           if (typeof id === 'string')
             transport.track(
               id,
-              modern &&
+              payload.tool !== 'turn/takeover' &&
+                (result.structuredContent?.data as Record<string, unknown>)?.reviewRoute !==
+                  'parent' &&
+                modern &&
                 payload.args?.background === true &&
                 hasTaskClientCapabilityV2({ _meta: ctx.mcpReq.envelope })
             );

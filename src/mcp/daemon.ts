@@ -1,25 +1,18 @@
-import { lstat, mkdir, unlink } from 'node:fs/promises';
-import { createConnection, createServer } from 'node:net';
-import { homedir } from 'node:os';
+import { lstat, unlink } from 'node:fs/promises';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 
 import { getAcpExecutor } from '../executors/acp.js';
 import { startJournal } from '../storage/task-journal.js';
 
 import { createGatewayServer } from './server.js';
+import { workerDir, controlServer } from './service.js';
 import { TaskTransport } from './tasks.js';
 
 // A named, owner-only Unix socket is one trust boundary. All attached
 // clients in this profile intentionally share the same task namespace.
 export async function daemon(profile: string, attach: boolean): Promise<void> {
-  if (process.platform === 'win32') throw new Error('Daemon mode requires Unix domain sockets');
-  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(profile))
-    throw new Error('Expected a short alphanumeric profile name');
-  const dir = join(homedir(), '.aai-gateway', 'workers', profile);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const stat = await lstat(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
-    throw new Error('Worker directory must be private and owned by this user');
+  const dir = await workerDir(profile);
   const path = join(dir, 'ipc');
   if (Buffer.byteLength(path) > 100) throw new Error('Profile socket path is too long');
   if (attach) {
@@ -39,6 +32,9 @@ export async function daemon(profile: string, attach: boolean): Promise<void> {
   }
   process.umask(0o077);
   const { DatabaseSync } = await import('node:sqlite');
+  // Serialize stale socket cleanup and bind, including concurrent cold starts.
+  const lock = new DatabaseSync(join(dir, 'startup.sqlite'));
+  lock.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
   const service = await createGatewayServer();
   const server = createServer({ pauseOnConnect: true });
   // Remove a stale socket only after the OS confirms there is no listener.
@@ -65,10 +61,20 @@ export async function daemon(profile: string, attach: boolean): Promise<void> {
     server.once('error', reject);
     server.listen(path, resolve);
   });
+  lock.exec('COMMIT');
+  lock.close();
   const closeJournal = startJournal(new DatabaseSync(join(dir, 'tasks.sqlite')), getAcpExecutor());
   await service.initialize();
+  const clients = new Set<Socket>();
   const accept = (socket: import('node:net').Socket): void => {
-    service.attach(new TaskTransport(socket, socket));
+    clients.add(socket);
+    const transport = new TaskTransport(socket, socket);
+    socket.once('close', () => {
+      clients.delete(socket);
+      void transport.close();
+    });
+    socket.on('error', () => socket.destroy());
+    service.attach(transport);
     socket.resume();
   };
   server.off('connection', hold);
@@ -76,8 +82,18 @@ export async function daemon(profile: string, attach: boolean): Promise<void> {
   for (const socket of pending) accept(socket);
   pending.clear();
   process.once('exit', closeJournal);
+  const control = await controlServer(
+    dir,
+    profile,
+    () => ({ connections: clients.size, ...getAcpExecutor().counts() }),
+    () => {
+      server.close();
+      return (): void => void service.shutdown('service stop');
+    }
+  );
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
     process.once(sig, () => {
+      control.close();
       server.close();
       void service.shutdown(sig);
     });

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   CreateTaskResultV2Schema,
   GetTaskResultV2Schema,
@@ -99,13 +101,20 @@ export function installTasks(
     const args = req.params?.arguments as Data | undefined;
     if (
       req.params?.name !== 'aai:exec' ||
-      args?.tool !== 'turn/start' ||
+      !['turn/start', 'turn/resume'].includes(String(args?.tool)) ||
+      !args ||
       (args.args as Data)?.background !== true ||
       !hasTaskClientCapabilityV2({ _meta: ctx.mcpReq.envelope })
     )
       return response;
     const t = (response.structuredContent as Data | undefined)?.data as Data | undefined;
-    if (!t || typeof t.taskId !== 'string' || !getAcpExecutor().snapshot(t.taskId)) return response;
+    if (
+      !t ||
+      t.reviewRoute === 'parent' ||
+      typeof t.taskId !== 'string' ||
+      !getAcpExecutor().snapshot(t.taskId)
+    )
+      return response;
     return CreateTaskResultV2Schema.parse({ ...pickTask(t), resultType: 'task' });
   });
   for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel']) {
@@ -120,6 +129,11 @@ export function installTasks(
         if (!task) throw new ProtocolError(-32602, 'Unknown task');
         const app = String(task.app);
         const current = await execute(app, 'turn/result', { turnId: id }, ctx.mcpReq.envelope);
+        if (current.reviewRoute === 'parent' && method !== 'tasks/cancel')
+          throw new ProtocolError(
+            -32602,
+            'Use turn/status and turn/respondPermission for parent review'
+          );
         if (method === 'tasks/get') return taskResult(current);
         if (method === 'tasks/cancel') {
           if (current.done) throw new ProtocolError(-32602, 'Task already finished');
@@ -165,6 +179,7 @@ export function installTasks(
 // The SDK routes core list-change subscriptions. Extend its acknowledgement
 // with just the task IDs accepted on this connection, preserving core filters.
 export class TaskTransport extends StdioServerTransport {
+  readonly connectionId = randomUUID();
   private requested = new Map<string | number, string[]>();
   private subscriptions = new Map<string | number, string[]>();
   private owned = new Set<string>();
@@ -198,7 +213,12 @@ export class TaskTransport extends StdioServerTransport {
         if (ids.length)
           this.requested.set(
             msg.id,
-            ids.filter((id) => this.known.has(id) && getAcpExecutor().snapshot(id))
+            ids.filter(
+              (id) =>
+                this.known.has(id) &&
+                getAcpExecutor().snapshot(id) &&
+                getAcpExecutor().snapshot(id)?.reviewRoute !== 'parent'
+            )
           );
       }
       if ('method' in msg && msg.method === 'notifications/cancelled') {
@@ -233,6 +253,7 @@ export class TaskTransport extends StdioServerTransport {
       event.kind === 'status' &&
       shouldNotify(event) &&
       this.owned.has(taskId) &&
+      getAcpExecutor().notificationOwner(taskId) === this.connectionId &&
       process.env.AAI_CLAUDE_CHANNEL === '1' &&
       (event.delivery.mode === 'channel' ||
         (event.delivery.mode === 'auto' && !this.native.has(taskId)))

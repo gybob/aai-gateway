@@ -131,9 +131,9 @@ openclaw plugins install openclaw-aai-gateway-plugin
 }
 ```
 
-支持 MCP Tasks 的客户端会在后台跟踪任务。其他客户端会收到 `taskId`，可以用 `turn/wait` 等待完成或审批，`turn/poll` 获取进度，`turn/result` 重复读取结果。由上游模型审核时，请设 `background: false`，收到 `input_required` 后用 `turn/respondPermission` 回复。原生后台任务可能直接向用户弹出审批框。
+支持 MCP Tasks 的客户端会在后台跟踪任务。其他客户端会收到 `taskId`，可以用 `turn/wait` 等待完成或审批，`turn/poll` 获取进度，`turn/result` 重复读取结果。Codex 建会话时选 `approvalPolicy: "parent"`，或在启动任务时用 `reviewRoute: "parent"` 路由收到的审批请求。此时即使 `background: true` 也会返回任务 ID，跳过原生弹窗。收到 `input_required` 后用 `turn/respondPermission` 回复。自动唤醒需要宿主已启用通道或配置了接收 webhook 的程序。
 
-要在断开后继续执行，请单独运行 `aai-gateway --daemon work`，让 MCP 客户端启动 `aai-gateway --attach work`（Unix，Node.js 22.13+）。只有互相信任的客户端才应共用同一配置。默认 stdio 进程仍随客户端退出。
+在 Unix 和 Node.js 22.13+ 上，让 MCP 客户端启动 `npx -y aai-gateway --connect work`，即可按需启动并复用后台服务，无须保留终端。仅在互信客户端之间共享配置名。默认 stdio 随客户端退出。用 `aai-gateway service status work` 查看服务，用 `turn/takeover` 接管运行中的任务。
 
 导入技能时保留原始文件。按本机安装方式直接调用原生 MCP 工具，或查询 `app:<id>` 后通过 `aai:exec` 调用。同一操作只走一条路径。[通知与恢复说明](docs/architecture.md#async-tasks)
 

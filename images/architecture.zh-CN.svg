@@ -11,7 +11,7 @@
     <text x="769" y="44" font-size="20" font-weight="600" fill="#1c1d20">OpenCode</text>
     <rect x="907" y="12" width="242" height="50" rx="8" fill="#f5f5f5" stroke="#ddd" stroke-width="1.4"/>
     <text x="1028" y="44" font-size="20" font-weight="600" fill="#1c1d20">…</text>
-    <text x="640" y="83" font-size="16" font-weight="400" fill="#51575f">MCP 标准输入输出 · 直接连接或接入本地后台服务</text>
+    <text x="640" y="83" font-size="16" font-weight="400" fill="#51575f">MCP 标准输入输出 · 独立运行或通过 --connect 按需共享服务</text>
     <path d="M 634 89 h 12 l -6 10 z" fill="#707782"/>
     <rect x="24" y="104" width="1232" height="308" rx="14" fill="#fff" stroke="#0664ef" stroke-width="2.8"/>
     <text x="640" y="137" font-size="25" font-weight="650" fill="#055cd5">AAI Gateway</text>
@@ -30,7 +30,7 @@
     <text x="640" y="299" font-size="15" font-weight="400" fill="#192029">轮询、等待或订阅</text>
     <rect x="762" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
     <text x="872" y="273" font-size="17" font-weight="600" fill="#192029">权限审批</text>
-    <text x="872" y="299" font-size="15" font-weight="400" fill="#192029">自动审核或上游审批</text>
+    <text x="872" y="299" font-size="15" font-weight="400" fill="#192029">自动审核、上游审批与审计</text>
     <rect x="994" y="243" width="220" height="74" rx="8" fill="#fff" stroke="#a8cfff" stroke-width="1.4"/>
     <text x="1104" y="273" font-size="17" font-weight="600" fill="#192029">事件通知</text>
     <text x="1104" y="299" font-size="15" font-weight="400" fill="#192029">Channels 和 Webhook</text>

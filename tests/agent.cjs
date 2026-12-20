@@ -30,7 +30,27 @@ require('readline')
             }),
           120
         );
+      if (text === 'partial')
+        return send({
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'partial result' },
+            },
+          },
+        });
       if (text === 'long') return;
+      if (text === 'reviewTimeout')
+        return send({
+          id,
+          error: {
+            code: -32603,
+            message: 'Internal error',
+            data: { message: 'automatic approval timed out' },
+          },
+        });
       if (text === 'fail')
         return send({ id, error: { code: -32603, message: 'error', data: { reason: 'test' } } });
       setTimeout(

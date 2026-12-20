@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -250,6 +250,45 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
     notifications.find((n) => n.method === 'notifications/claude/channel')?.params.meta.task_id,
     manual.taskId
   );
+  const session = (await call('session/new', { cwd: env.HOME })).structuredContent.data;
+  const parent = (
+    await call('turn/start', {
+      sessionId: session.sessionId,
+      background: true,
+      reviewRoute: 'parent',
+      prompt: [{ type: 'text', text: 'ask' }],
+    })
+  ).structuredContent.data;
+  assert.equal(parent.reviewRoute, 'parent');
+  const pid = parent.taskId;
+  const prompt = (await call('turn/wait', { taskId: pid })).structuredContent.data;
+  assert.equal(prompt.waitReason, 'input_required');
+  assert.ok(
+    notifications.some(
+      (n) =>
+        n.method === 'notifications/claude/channel' &&
+        n.params.meta.task_id === pid &&
+        n.params.meta.status === 'input_required'
+    )
+  );
+  assert.ok((await req('tasks/get', { taskId: pid })).error);
+  await call('turn/respondPermission', {
+    taskId: pid,
+    permissionId: prompt.permissionRequests[0].permissionId,
+    decision: { type: 'select', optionId: 'reject_once' },
+  });
+  assert.equal(
+    (await call('turn/wait', { taskId: pid })).structuredContent.data.waitReason,
+    'terminal'
+  );
+  assert.ok(
+    notifications.some(
+      (n) =>
+        n.method === 'notifications/claude/channel' &&
+        n.params.meta.task_id === pid &&
+        n.params.meta.status === 'completed'
+    )
+  );
 });
 test(
   'worker retains jobs after detach, restores terminal state and marks interrupted work failed',
@@ -280,7 +319,11 @@ test(
     await a.m.close();
     const b = await connect();
     assert.equal((await b.call('turn/wait', { taskId })).status, 'completed');
-    const incomplete = await b.start('long');
+    const incomplete = await b.start('partial');
+    assert.equal(
+      (await b.call('turn/poll', { taskId: incomplete.taskId, cursor: 0 })).content[0].text,
+      'partial result'
+    );
     await b.m.close();
     worker.kill('SIGKILL');
     await once(worker, 'exit');
@@ -291,6 +334,24 @@ test(
       (await c.call('turn/status', { taskId: incomplete.taskId })).error.code,
       'worker_interrupted'
     );
+    assert.equal(
+      (await c.call('turn/result', { taskId: incomplete.taskId })).content[0].text,
+      'partial result'
+    );
+    const args = {
+      taskId: incomplete.taskId,
+      sessionId: (await c.call('session/new', { cwd: env.HOME })).sessionId,
+      prompt: [{ type: 'text', text: 'check partial progress' }],
+    };
+    assert.equal((await c.raw('turn/resume', args)).structuredContent.success, false);
+    const next = await c.call('turn/resume', { ...args, reviewed: true });
+    assert.equal(next.resumedFrom, incomplete.taskId);
+    assert.equal((await c.call('turn/wait', { taskId: next.taskId })).status, 'completed');
+    assert.equal(
+      (await c.raw('turn/resume', { ...args, reviewed: true })).structuredContent.success,
+      false
+    );
+    assert.equal((await c.call('turn/wait', { taskId: incomplete.taskId })).waitReason, 'terminal');
     await c.m.close();
   }
 );
@@ -312,5 +373,106 @@ test('approval timeout fails closed, preserves status and never executes a queue
   const final = await call('turn/result', { taskId: a.taskId });
   assert.equal(final.status, 'failed');
   assert.equal(final.error.code, 'permission_timeout');
+  assert.equal(final.diagnostic, 'gateway_permission_timeout');
   assert.equal((await call('turn/result', { taskId: b.taskId })).content.length, 0);
 });
+test('wait ignores output, reports timeout and preserves downstream review errors', async (t) => {
+  const { call, start } = await client(t, fixture(t));
+  const { taskId } = await start();
+  const wait = await call('turn/wait', { taskId, timeoutMs: 220 });
+  assert.equal(wait.waitReason, 'timeout');
+  assert.ok(wait.waitedMs >= 200);
+  assert.equal(wait.content[0].text, 'fixture ok');
+  assert.equal((await call('turn/wait', { taskId })).waitReason, 'terminal');
+  const failure = await start('reviewTimeout');
+  const result = await call('turn/wait', { taskId: failure.taskId });
+  assert.equal(result.diagnostic, 'downstream_review_timeout_reported');
+  assert.equal(result.error.data.message, 'automatic approval timed out');
+});
+test(
+  'concurrent auto-start, takeover, audit, busy guards and safe upgrade',
+  {
+    skip:
+      process.platform === 'win32' ||
+      parseInt(process.versions.node) < 22 ||
+      /^22\.([0-9]|1[012])\./.test(process.versions.node),
+    timeout: 45000,
+  },
+  async (t) => {
+    const env = fixture(t);
+    const run = (cmd, ...args) =>
+      spawnSync(process.execPath, [cli, 'service', cmd, 'shared', ...args], {
+        env,
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+    const service = (cmd) => {
+      const r = run(cmd);
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout);
+    };
+    assert.equal(service('status').running, false);
+    t.after(() => {
+      run('stop');
+    });
+    const [a, b] = await Promise.all([
+      client(t, env, ['--connect', 'shared']),
+      client(t, env, ['--connect', 'shared']),
+    ]);
+    const first = service('status');
+    assert.equal(first.connections, 2);
+    assert.equal(service('start').pid, first.pid);
+    assert.equal(first.versionMismatch, false);
+    assert.match(run('restart').stderr, /busy/);
+    const { taskId } = await a.start('ask', { background: true, reviewRoute: 'parent' });
+    const input = await a.call('turn/wait', { taskId });
+    assert.equal(input.status, 'input_required');
+    assert.equal((await b.call('turn/takeover', { taskId })).permissionRequests.length, 1);
+    const answer = {
+      taskId,
+      permissionId: input.permissionRequests[0].permissionId,
+      decision: { type: 'select', optionId: 'allow_once' },
+    };
+    assert.equal((await a.raw('turn/respondPermission', answer)).structuredContent.success, false);
+    assert.ok((await b.call('turn/respondPermission', answer)).accepted);
+    assert.equal((await b.call('turn/wait', { taskId })).status, 'completed');
+    const log = run('logs', 'taskId=' + taskId);
+    assert.equal(log.status, 0, log.stderr);
+    assert.doesNotMatch(log.stdout, /test command|fixture ok/);
+    const records = log.stdout.trim().split('\n').map(JSON.parse);
+    const approved = records.find((e) => e.decision === 'allow_once');
+    assert.ok(approved.durationMs >= 0);
+    assert.equal(approved.reviewer, 'parent');
+    assert.notEqual(approved.connectionId, records[0].connectionId);
+    assert.equal(approved.connectionId, records.find((e) => e.event === 'takeover').connectionId);
+    const long = await a.start('long');
+    await a.m.close();
+    await b.m.close();
+    const detached = service('status');
+    assert.equal(detached.connections, 0);
+    assert.equal(detached.active, 1);
+    assert.match(run('stop').stderr, /busy/);
+    const c = await client(t, env, ['--connect', 'shared']);
+    await c.call('turn/cancel', { taskId: long.taskId });
+    await c.m.close();
+    const restarted = service('upgrade');
+    assert.notEqual(first.pid, restarted.pid);
+    assert.equal(restarted.tasks, 2);
+    assert.equal(service('stop').running, false);
+    assert.equal(service('status').running, false);
+    const preview = run('install', '--dry-run');
+    assert.match(preview.stdout, /--daemon/);
+    if (process.platform === 'darwin') {
+      const plist = spawnSync('plutil', ['-lint', '-'], {
+        input: preview.stdout,
+        encoding: 'utf8',
+      });
+      assert.equal(plist.status, 0, plist.stdout);
+      const startup = service('install');
+      assert.ok(startup.file.startsWith(env.HOME + '/'));
+      assert.ok(existsSync(startup.file));
+      service('uninstall');
+      assert.ok(!existsSync(startup.file));
+    }
+  }
+);

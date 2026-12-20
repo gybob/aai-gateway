@@ -131,9 +131,9 @@ openclaw plugins install openclaw-aai-gateway-plugin
 }
 ```
 
-MCP Tasks를 지원하는 클라이언트는 작업을 자동으로 추적합니다. 다른 클라이언트에서는 반환된 `taskId`로 `turn/wait`를 호출해 완료 또는 입력 요청을 기다리고, `turn/poll`로 진행 상황을 확인하며, `turn/result`로 결과를 다시 읽을 수 있습니다. 상위 에이전트가 검토하려면 `background: false`로 설정하고 `input_required`에 `turn/respondPermission`으로 응답합니다. 기본 MCP 작업은 사용자에게 직접 승인을 요청할 수 있습니다.
+MCP Tasks를 지원하는 클라이언트는 작업을 자동으로 추적합니다. 다른 클라이언트에서는 반환된 `taskId`로 `turn/wait`를 호출해 완료 또는 입력 요청을 기다리고, `turn/poll`로 진행 상황을 확인하며, `turn/result`로 결과를 다시 읽을 수 있습니다. Codex 세션에서 `approvalPolicy: "parent"`를 선택하거나 들어오는 승인 요청에 `reviewRoute: "parent"`를 지정하세요. `background: true`여도 승인 창 대신 작업 ID를 반환합니다. `input_required`에는 `turn/respondPermission`으로 응답하세요. 자동 알림에는 채널 또는 웹훅 수신 설정이 필요합니다.
 
-연결이 끊겨도 계속 실행하려면 `aai-gateway --daemon work`를 별도로 실행하고 MCP 클라이언트에서 `aai-gateway --attach work`로 연결하세요(Unix, Node.js 22.13 이상). 신뢰하는 클라이언트끼리만 프로필을 공유하세요. 기본 stdio 프로세스는 클라이언트와 함께 종료됩니다.
+Unix와 Node.js 22.13 이상에서 MCP 클라이언트가 `npx -y aai-gateway --connect work`를 실행하면 터미널을 열어 두지 않고도 서비스를 공유할 수 있습니다. 신뢰할 수 있는 클라이언트끼리만 공유하세요. 기본 stdio는 클라이언트와 함께 종료됩니다. `aai-gateway service status work`로 상태를 확인하고 `turn/takeover`로 실행 중인 작업을 인계받을 수 있습니다.
 
 스킬 원본은 그대로 유지합니다. 설치 방식에 따라 MCP 도구를 직접 사용하거나 `app:<id>`에서 확인한 뒤 `aai:exec`로 호출하세요. 같은 작업을 두 경로로 중복 실행하지 마세요. [알림 및 복구](docs/architecture.md#async-tasks)
 

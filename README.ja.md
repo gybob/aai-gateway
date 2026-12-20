@@ -131,9 +131,9 @@ openclaw plugins install openclaw-aai-gateway-plugin
 }
 ```
 
-MCP Tasks 対応クライアントはタスクを自動で追跡します。ほかのクライアントでは返された `taskId` を使い、`turn/wait` で完了や入力を待ち、`turn/poll` で進捗を取得し、`turn/result` で結果を再取得できます。親エージェントが審査する場合は `background: false` に設定し、`input_required` に対して `turn/respondPermission` で応答します。ネイティブタスクではユーザーに直接確認する場合があります。
+MCP Tasks 対応クライアントはタスクを自動で追跡します。ほかのクライアントでは返された `taskId` を使い、`turn/wait` で完了や入力を待ち、`turn/poll` で進捗を取得し、`turn/result` で結果を再取得できます。Codex のセッションで `approvalPolicy: "parent"` を選ぶか、受信した承認要求に `reviewRoute: "parent"` を指定します。`background: true` でもタスク ID が返り、確認画面は開きません。`input_required` には `turn/respondPermission` で応答します。自動通知にはチャネルか webhook の受信設定が必要です。
 
-切断後も実行するには `aai-gateway --daemon work` を別途起動し、MCP クライアントから `aai-gateway --attach work` で接続します（Unix、Node.js 22.13 以上）。同じプロファイルを共有するのは信頼できるクライアントに限ってください。通常の stdio プロセスはクライアントと一緒に終了します。
+Unix と Node.js 22.13 以上では、MCP クライアントから `npx -y aai-gateway --connect work` を起動すると、端末を開いたままにせずにサービスを共有できます。信頼できるクライアント間でのみ共有してください。通常の stdio はクライアントと共に終了します。`aai-gateway service status work` で状態を確認し、`turn/takeover` で実行中のタスクを引き継げます。
 
 スキルの原文は保持されます。導入方法に応じて MCP ツールを直接呼ぶか、`app:<id>` を確認して `aai:exec` を使います。重複実行を避けてください。[通知と復旧](docs/architecture.md#async-tasks)
 

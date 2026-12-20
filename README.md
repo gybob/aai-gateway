@@ -131,9 +131,9 @@ Version 2 requires Node.js 20+. Use `session/new` to create a session, then pass
 }
 ```
 
-On a compatible MCP Tasks connection the host follows the task. Other clients receive a `taskId`. Call `turn/wait` for completion or input, `turn/poll` for progress, and `turn/result` for repeatable reads. For parent review, use `background: false` and answer `input_required` via `turn/respondPermission`. A native task may prompt the user instead.
+On a compatible MCP Tasks connection the host follows the task. Other clients receive a `taskId`. Call `turn/wait` for completion or input, `turn/poll` for progress, and `turn/result` for repeatable reads. For parent review, create the Codex session with `approvalPolicy: "parent"` or use `reviewRoute: "parent"` for incoming requests. Even with `background: true` this returns a task ID and skips native forms. Answer `input_required` with `turn/respondPermission`. Automatic wake-up requires a configured channel or webhook listener.
 
-To continue after disconnect, run `aai-gateway --daemon work` separately and configure the MCP client to launch `aai-gateway --attach work` (Unix, Node.js 22.13+). Only trusted clients should share a profile. The default stdio process exits with its client.
+On Unix with Node 22.13+, use `npx -y aai-gateway --connect work` to start or reuse a shared worker without keeping a terminal open. Only trusted clients should share a profile. Default stdio exits with its client. Check `aai-gateway service status work` and use `turn/takeover` to claim an active task.
 
 Imported skills keep their original files. Choose native MCP tools or look up `app:<id>` and call `aai:exec` according to the local installation. Use one route per action. [Notifications and recovery](docs/architecture.md#async-tasks)
 

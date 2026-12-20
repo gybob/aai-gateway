@@ -326,7 +326,7 @@ Version 2 runs on Node 20+ and keeps the v1 SDK for downstream MCP clients. The 
 | `turn/status` | `{"taskId":"…" }` | Immediate metadata and pending permission requests |
 | `turn/list` | `{}` or `{"sessionId":"…"}` | All retained tasks for this app, optionally filtered |
 | `turn/poll` | `{"taskId":"…","cursor":0,"timeoutMs":30000}` | Non-consuming delta read from a block offset. Use the returned cursor next time. Omitting cursor drains the legacy shared unread buffer. |
-| `turn/wait` | `{"taskId":"…","timeoutMs":30000}` | Wait for input or termination, then return a snapshot. A timeout returns current state without stopping execution. Poll and wait accept 0–300000 ms. |
+| `turn/wait` | `{"taskId":"…","timeoutMs":30000}` | Wait for input or termination, then return a snapshot. A timeout returns current state without stopping execution. Check `waitedMs` and `waitReason` (timeout, input_required or terminal). Poll and wait accept 0–300000 ms. |
 | `turn/result` | `{"taskId":"…"}` | Repeatable snapshot with `result.content`, including partial output. Text is capped at 200000 characters. Check `truncated`. |
 | `turn/respondPermission` | `{"taskId":"…","permissionId":"…","decision":{"type":"select","optionId":"allow_once"}}` | Review the actual options first. Use `{"type":"cancel"}` to reject a request. |
 | `turn/cancel` | `{"taskId":"…"}` | Cancel a queued or active turn |
@@ -335,18 +335,53 @@ Version 2 runs on Node 20+ and keeps the v1 SDK for downstream MCP clients. The 
 
 ### Delivery and review
 
-- A client declaring `io.modelcontextprotocol/tasks` on MCP 2026-07-28 can set `background: true` inside `turn/start` arguments. It receives a native task handle, follows `tasks/get`, and can send `tasks/update` or `tasks/cancel`. Legacy clients still receive an ordinary turn handle. See the [Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+- A client declaring `io.modelcontextprotocol/tasks` on MCP 2026-07-28 can set `background: true` inside `turn/start` arguments. For native review it receives a native task handle, follows `tasks/get`, and can send `tasks/update` or `tasks/cancel`. Legacy clients still receive an ordinary turn handle. See the [Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
 - To subscribe, pass `notifications.taskIds` to `subscriptions/listen` and check the acknowledged IDs. On reconnect, read each task first. Listen for `notifications/tasks` and use `tasks/get` after subscribing to cover races. The standard stream carries detailed task results. Cancel the subscription with `notifications/cancelled`. Task cancellation is a separate operation.
-- Native `input_required` uses elicitation forms keyed by permission ID. For model-led review, keep `background: false` and use `turn/respondPermission`. Check authorization and the exact command. Default to single-use approvals and ask the user before sensitive actions. Set `AAI_PERMISSION_MS` or `AAI_TURN_IDLE_MS` on the gateway to override the five- and ten-minute defaults.
+- Native `input_required` uses elicitation forms keyed by permission ID. For model-led review, choose `reviewRoute: "parent"` (the default for a Codex session configured with parent review) and use `turn/respondPermission`. Even with `background: true`, this route returns a normal task ID to avoid native dialogs. It needs a configured channel, a webhook consumer or polling. `reviewRoute: "native"` opts into client forms when supported. Routing only affects requests actually forwarded by the adapter. Check authorization and the exact command. Default to single-use approvals and ask the user before sensitive actions. Set `AAI_PERMISSION_MS` or `AAI_TURN_IDLE_MS` on the gateway to override the five- and ten-minute defaults.
 - The optional `notification` field on `turn/start` accepts `{"mode":"auto","events":["input_required","completed","failed","cancelled"]}`. The filter controls channel and webhook hints. Native subscriptions and polling are independent. `poll` disables hints. Check task state after a hint and deduplicate by event ID and sequence.
 - Set `AAI_CLAUDE_CHANNEL=1` only on a trusted host and explicitly enable the server in [Claude Code Channels](https://code.claude.com/docs/en/channels-reference). With `auto`, the gateway emits hints to that connection for non-native turns. Use `channel` to opt in explicitly. The client must stay connected and accept channel events.
 - To use `webhook`, the operator supplies `AAI_TASK_WEBHOOK_URL` (HTTPS or loopback HTTP) and optionally `AAI_TASK_WEBHOOK_TOKEN` (Bearer). Never put credentials in tool arguments. The destination is fixed at the host. Delivery sends only app, status, taskId, eventId and sequence. Redirects are disabled. Transport failures, 429 and 5xx get up to two retries. Missed notifications do not invalidate results.
 
 ### Optional local worker
 
-On Unix with Node 22.13+ run `aai-gateway --daemon work` as a separate supervised process. Configure each trusted MCP client with command `aai-gateway` and arguments `["--attach","work"]`. Use separate profiles for independent task namespaces. A profile shares tasks and approval authority among clients with access to that OS account. It is not a multi-tenant authentication system. App configuration is still shared. A worker uses the environment present at startup.
+On Unix with Node 22.13+ use `npx -y aai-gateway --connect work` for automatic startup and reuse. For manual operation run `aai-gateway --daemon work` as a separate supervised process. Configure each trusted MCP client with command `aai-gateway` and arguments `["--attach","work"]`. Use separate profiles for independent task namespaces. A profile shares tasks and approval authority among clients with access to that OS account. It is not a multi-tenant authentication system. App configuration is still shared. A worker uses the environment present at startup.
 
 The owner-only directory `~/.aai-gateway/workers/work/` contains a Unix socket and a SQLite task journal. Output may contain sensitive data. The journal records events and snapshots, coalescing progress at one-second intervals. Completed turns expire after seven days with hourly cleanup. Client disconnect leaves the worker running. A worker crash loses live ACP sessions. On restart, unfinished checkpoints become `failed` with `worker_interrupted`. Inspect partial output and external effects before starting a new session. Commands are never automatically replayed. Use `turn/list` and `turn/result` after reconnect. Default stdio mode has no persistent task journal and stops with its client.
+
+### Service operations
+
+Use the same profile for all commands below. Without a name, service commands use `work`. A worker inherits the environment of the first launcher. Set the channel or webhook configuration there. A later connection cannot replace those settings. The relay requires a live client to deliver channel messages. No service can wake a host that ignores them.
+
+| Command | Behavior |
+|---|---|
+| `aai-gateway service start work` | Start detached or report the running instance |
+| `aai-gateway service status work` | Report PID, version, CLI mismatch, client count, retained tasks and active tasks |
+| `aai-gateway service stop work` | Refuse to stop while any clients or active tasks remain |
+| `aai-gateway service restart work` | Stop when idle and launch the invoking CLI |
+| `aai-gateway service upgrade work` | Switch an idle worker to the invoking CLI version. Install or select that package version first. This does not download packages or change login registration. |
+| `aai-gateway service install work --dry-run` | Preview the macOS LaunchAgent or Linux user systemd unit. Remove the flag to enable startup at the next login. Use a stable installation path. Only PATH is copied into the file. |
+| `aai-gateway service uninstall work` | Remove future login startup. The active process keeps running. |
+| `aai-gateway service logs work taskId=ID` | Query audit records. Combine exact filters for taskId, sessionId, client and connectionId. |
+
+A 2.0 worker has no management socket. Use `--attach` to finish its tasks before retiring it. When a newer client detects a version mismatch it warns on stderr and leaves the existing worker running. Login startup and automatic connection are independent. The latter starts a missing process on demand, including after a crash.
+
+### Background review and audit
+
+Example for a previously created idle Codex session with a channel listener enabled on the host and worker
+
+```json
+{"app":"codex","tool":"turn/start","args":{"sessionId":"<session>","prompt":[{"type":"text","text":"Run the tests"}],"approvalPolicy":"parent","background":true,"notification":{"mode":"channel","events":["input_required","completed","failed","cancelled"]}}}
+```
+
+Changing approvalPolicy on turn/start changes the Codex session mode and persists. The adapter must acknowledge it before execution. Use `reviewRoute: "parent"` with automatic review to route any permission requests that the adapter actually forwards. A Guardian timeout alone does not provide an actionable permission ID. The gateway never approves or replays a command on that basis. If no request arrives, inspect results and switch the idle session to parent review for the next authorized action.
+
+Worker files live in `~/.aai-gateway/logs/PROFILE/` and direct stdio logs in `logs/stdio-PID/`. The audit files `tasks.jsonl` and `approvals.jsonl` omit command bodies, prompt text and review rationales. Protect and archive these files locally. The operational gateway.log and SQLite journal may contain sensitive downstream errors or results. Client names are self-reported. A parent decision identifies the designated tool route. A native form is recorded as via=form and reviewer=unknown because the gateway cannot establish who submitted it. Gateway expiry is recorded as timeout. Structured Codex Guardian updates record the auto verdict, timing when both events exist and attempt number for identical actions in one turn. A later success retains the count in reviewTimeouts. Error messages mentioning review timeouts are diagnostic hints only.
+
+### Reconnection and recovery
+
+1. Use `turn/list` for the app and read `turn/result`. To claim an active task call `turn/takeover` with `{"taskId":"…","notification":{"mode":"auto"}}`. Read any returned pending inputs immediately. Channel delivery and approval responses move to the claiming connection. Previously issued native subscriptions may still observe the task. Another trusted connection can take over again.
+2. For a failed `worker_interrupted` task inspect partial results and external effects first. Create a fresh session with the intended project and approval policy. Submit `turn/resume` with `{"taskId":"…","sessionId":"<new session>","reviewed":true,"prompt":[{"type":"text","text":"Check the current files and run only the remaining tests."}]}`.
+3. The returned task has a new ID and a `resumedFrom` link. The original remains failed. The gateway accepts one continuation per retained interrupted task. It never injects old text or recreates a lost ACP conversation. Provide the necessary context in the new prompt.
 
 ### Imported skills
 

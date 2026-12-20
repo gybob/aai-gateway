@@ -9,11 +9,7 @@ import { AaiError } from '../errors/errors.js';
 import type { McpConfig } from '../types/aai-json.js';
 
 import type { McpAppPatch } from './import-service.js';
-import {
-  buildMcpImportConfig,
-  buildSkillImportSource,
-  normalizeSummaryInput,
-} from './importer.js';
+import { buildMcpImportConfig, buildSkillImportSource, normalizeSummaryInput } from './importer.js';
 
 export interface ParsedMcpImportArgs {
   name?: string;
@@ -29,7 +25,9 @@ export interface ParsedSkillImportArgs {
   enableScope?: 'current' | 'all';
 }
 
-export function parseMcpImportArguments(args: Record<string, unknown> | undefined): ParsedMcpImportArgs {
+export function parseMcpImportArguments(
+  args: Record<string, unknown> | undefined
+): ParsedMcpImportArgs {
   try {
     // Normalize: when command is an array (common in standard MCP JSON configs),
     // split into command (first element) + args (remaining elements).
@@ -73,7 +71,9 @@ export function parseMcpImportArguments(args: Record<string, unknown> | undefine
   }
 }
 
-export function parseSkillImportArguments(args: Record<string, unknown> | undefined): ParsedSkillImportArgs {
+export function parseSkillImportArguments(
+  args: Record<string, unknown> | undefined
+): ParsedSkillImportArgs {
   try {
     const source = buildSkillImportSource({
       path: asOptionalString(args?.path),
@@ -135,9 +135,9 @@ export function parseMcpAppPatch(args: Record<string, unknown> | undefined): Mcp
   return patch;
 }
 
-function parseOptionalMcpImportMetadata(args: Record<string, unknown> | undefined):
-  | { summary: string; enableScope: 'current' | 'all' }
-  | undefined {
+function parseOptionalMcpImportMetadata(
+  args: Record<string, unknown> | undefined
+): { summary: string; enableScope: 'current' | 'all' } | undefined {
   const hasSummary = args?.summary !== undefined;
   const hasEnableScope = args?.enableScope !== undefined;
   const providedCount = Number(hasSummary) + Number(hasEnableScope);
@@ -193,7 +193,10 @@ export function asOptionalStringArray(value: unknown, field: string): string[] |
   return normalized as string[];
 }
 
-export function asOptionalStringRecord(value: unknown, field: string): Record<string, string> | undefined {
+export function asOptionalStringRecord(
+  value: unknown,
+  field: string
+): Record<string, string> | undefined {
   const normalized = tryParseJsonString(value);
   if (normalized === undefined) return undefined;
   if (!isStringRecord(normalized)) {
@@ -218,7 +221,10 @@ function tryParseJsonString(value: unknown): unknown {
   }
 }
 
-export function normalizeArgumentsWithSchema(value: unknown, schema: Record<string, unknown>): unknown {
+export function normalizeArgumentsWithSchema(
+  value: unknown,
+  schema: Record<string, unknown>
+): unknown {
   const normalized = parseJsonStringForExpectedType(value, schema);
   const type = schema.type as string | undefined;
 
@@ -272,10 +278,18 @@ function parseJsonStringForExpectedType(value: unknown, schema: Record<string, u
   const trimmed = value.trim();
 
   if (expectedType === 'object' && trimmed.startsWith('{')) {
-    try { return JSON.parse(trimmed); } catch { return value; }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
   }
   if (expectedType === 'array' && trimmed.startsWith('[')) {
-    try { return JSON.parse(trimmed); } catch { return value; }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
   }
   return value;
 }
@@ -288,14 +302,13 @@ export function summarizeExecArgs(args: Record<string, unknown>): Record<string,
   const summary: Record<string, unknown> = { keys: Object.keys(args) };
 
   if (typeof args.sessionId === 'string') summary.sessionId = args.sessionId;
+  if (typeof args.taskId === 'string') summary.taskId = args.taskId;
   if (typeof args.turnId === 'string') summary.turnId = args.turnId;
 
   if (typeof args.text === 'string') {
     summary.textLength = args.text.length;
-    summary.textPreview = truncateLogPreview(args.text);
   } else if (typeof args.message === 'string') {
     summary.messageLength = args.message.length;
-    summary.messagePreview = truncateLogPreview(args.message);
   } else if (Array.isArray(args.prompt)) {
     summary.promptBlocks = args.prompt.length;
   }
@@ -314,11 +327,9 @@ export function summarizeExecResult(result: unknown): Record<string, unknown> | 
   if (typeof record.done === 'boolean') summary.done = record.done;
   if (typeof record.cancelled === 'boolean') summary.cancelled = record.cancelled;
   if (typeof record.status === 'string') summary.status = record.status;
-  if (typeof record.error === 'string') summary.error = truncateLogPreview(record.error);
+  if (typeof record.error === 'string') summary.hasError = true;
   if (Array.isArray(record.content)) {
     summary.contentBlocks = record.content.length;
-    const textPreview = previewStructuredContent(record.content);
-    if (textPreview) summary.textPreview = textPreview;
   }
 
   return Object.keys(summary).length > 0 ? summary : undefined;
@@ -350,12 +361,17 @@ export function summarizeMcpImportRequest(options: ParsedMcpImportArgs): Record<
     ...(options.name ? { name: options.name } : {}),
     config: summarizeMcpConfig(options.config),
     ...(options.metadata
-      ? { summaryLength: options.metadata.summary.length, enableScope: options.metadata.enableScope }
+      ? {
+          summaryLength: options.metadata.summary.length,
+          enableScope: options.metadata.enableScope,
+        }
       : {}),
   };
 }
 
-export function summarizeSkillImportRequest(options: ParsedSkillImportArgs): Record<string, unknown> {
+export function summarizeSkillImportRequest(
+  options: ParsedSkillImportArgs
+): Record<string, unknown> {
   return {
     path: options.path,
     ...(options.enableScope ? { enableScope: options.enableScope } : {}),
@@ -381,20 +397,4 @@ export function summarizeMcpConfig(config: McpConfig): Record<string, unknown> {
         ...(config.timeout ? { timeout: config.timeout } : {}),
       };
   }
-}
-
-function truncateLogPreview(value: string, maxChars = 160): string {
-  return value.length <= maxChars ? value : `${value.slice(0, maxChars)}...`;
-}
-
-function previewStructuredContent(content: unknown[], maxChars = 160): string | undefined {
-  const text = content
-    .filter(
-      (item): item is { type?: unknown; text?: unknown } =>
-        !!item && typeof item === 'object' && !Array.isArray(item)
-    )
-    .filter((item) => item.type === 'text' && typeof item.text === 'string')
-    .map((item) => item.text as string)
-    .join('');
-  return text.length > 0 ? truncateLogPreview(text, maxChars) : undefined;
 }

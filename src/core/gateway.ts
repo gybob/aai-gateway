@@ -20,6 +20,7 @@ import { bumpGeneration, readGeneration, watchGeneration } from '../storage/gene
 import { loadManagedDescriptors } from '../storage/managed-registry.js';
 import type { RuntimeAppRecord } from '../types/aai-json.js';
 import type { CallerContext } from '../types/caller.js';
+import { actor } from '../utils/audit.js';
 import { getDotenvPath } from '../utils/dotenv.js';
 import { logger } from '../utils/logger.js';
 
@@ -214,6 +215,7 @@ export class Gateway {
       );
       logger.info(
         {
+          ...actor.getStore(),
           requestId,
           app: resolved.appId,
           tool: toolName,
@@ -227,6 +229,7 @@ export class Gateway {
     } catch (err) {
       logger.error(
         {
+          ...actor.getStore(),
           requestId,
           app: resolved.appId,
           tool: toolName,

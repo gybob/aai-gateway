@@ -18,6 +18,7 @@ import type {
   DetailedCapability,
   ExecutionResult,
 } from '../types/index.js';
+import { audit, actor, type Actor } from '../utils/audit.js';
 import { logger } from '../utils/logger.js';
 import { validateArgs, formatValidationErrors } from '../utils/schema-validator.js';
 import { AAI_GATEWAY_NAME, AAI_GATEWAY_VERSION } from '../version.js';
@@ -62,6 +63,7 @@ interface GatewayPermissionRequest {
 }
 
 interface PendingPermissionRequest extends GatewayPermissionRequest {
+  requestedAt?: number;
   appId: string;
   turnId: string;
   sessionId: string;
@@ -69,6 +71,14 @@ interface PendingPermissionRequest extends GatewayPermissionRequest {
 }
 
 interface PromptTurnState {
+  owner?: Actor;
+  takeover?: boolean;
+  reviewRoute?: 'parent' | 'native';
+  policy?: string;
+  resumedFrom?: string;
+  diagnostic?: string;
+  reviews?: Map<string, { start: number; action?: string; attempt: number; closed: boolean }>;
+  reviewTimeouts?: number;
   appId: string;
   turnId: string;
   sessionId: string;
@@ -188,6 +198,7 @@ export class AcpExecutor implements TaskCapableExecutor {
   private queuedTurnIdsBySession = new Map<string, string[]>();
   private coolingDown = new Set<string>();
   private changingModes = new Set<string>();
+  private policies = new Map<string, string>();
   private sessionOwners = new Map<string, string>();
   private requestId = 0;
   private turnCleanupInterval?: NodeJS.Timeout;
@@ -270,6 +281,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         [
           'turn/poll',
           'turn/status',
+          'turn/takeover',
           'turn/result',
           'turn/wait',
           'turn/respondPermission',
@@ -279,10 +291,30 @@ export class AcpExecutor implements TaskCapableExecutor {
         const id = requireTurnId(args);
         const task = this.snapshot(id, operation === 'turn/result');
         if (!task || task.app !== appId) throw new Error('Unknown task for this app');
+        if (operation === 'turn/takeover') {
+          const t = this.getPromptTurn(id);
+          const owner = actor.getStore();
+          if (!owner || terminal(t.status)) throw Error('Only an active task can be taken over');
+          if (args.notification !== undefined) t.delivery = delivery(args.notification);
+          t.owner = owner;
+          t.takeover = true;
+          audit('tasks', {
+            ...owner,
+            taskId: id,
+            sessionId: t.sessionId,
+            app: appId,
+            event: 'takeover',
+          });
+          return { success: true, data: this.snapshot(id) };
+        }
         if (operation === 'turn/status' || operation === 'turn/result')
           return { success: true, data: task };
         if (!this.promptTurns.has(id)) {
-          if (operation === 'turn/wait') return { success: true, data: this.snapshot(id, true) };
+          if (operation === 'turn/wait')
+            return {
+              success: true,
+              data: { ...this.snapshot(id, true), waitReason: 'terminal', waitedMs: 0 },
+            };
           if (operation === 'turn/poll') {
             const saved = this.recovered.get(id)!;
             const cursor = args.cursor;
@@ -326,7 +358,9 @@ export class AcpExecutor implements TaskCapableExecutor {
 
       if (
         appId === 'codex' &&
-        (operation === 'session/set_mode' || operation === 'turn/start') &&
+        (operation === 'session/set_mode' ||
+          operation === 'turn/start' ||
+          operation === 'turn/resume') &&
         typeof args.sessionId === 'string' &&
         this.changingModes.has(args.sessionId)
       ) {
@@ -335,28 +369,7 @@ export class AcpExecutor implements TaskCapableExecutor {
 
       if (appId === 'codex' && operation === 'session/set_mode') {
         const sessionId = requireSessionId(args);
-        if (
-          this.sessionOwners.get(sessionId) !== appId ||
-          this.activeTurnIdsBySession.has(sessionId) ||
-          this.coolingDown.has(sessionId)
-        ) {
-          throw new AaiError(
-            'INVALID_PARAMS',
-            'Select an idle Codex session owned by this gateway'
-          );
-        }
-        this.changingModes.add(sessionId);
-        try {
-          const data = await this.sendRequest(
-            appId,
-            operation,
-            { sessionId, modeId: args.modeId },
-            ACP_SESSION_TIMEOUT_MS
-          );
-          return { success: true, data };
-        } finally {
-          this.changingModes.delete(sessionId);
-        }
+        return { success: true, data: await this.changeCodexMode(sessionId, String(args.modeId)) };
       }
 
       if (operation === 'session/prompt') {
@@ -366,6 +379,25 @@ export class AcpExecutor implements TaskCapableExecutor {
         );
       }
 
+      if (operation === 'turn/resume') {
+        const source = requireTurnId(args);
+        const old = this.recovered.get(source);
+        if (
+          old?.app !== appId ||
+          (old?.error as GatewayTurnError)?.code !== 'worker_interrupted' ||
+          args.reviewed !== true
+        )
+          throw Error('Review the interrupted task and its side effects before explicit recovery');
+        const sessionId = requireSessionId(args);
+        if (this.sessionOwners.get(sessionId) !== appId || sessionId === old.sessionId)
+          throw Error('Create a new session for recovery');
+        if (
+          [...this.promptTurns.values()].some((t) => t.resumedFrom === source) ||
+          [...this.recovered.values()].some((t) => t.resumedFrom === source)
+        )
+          throw Error('Task already resumed');
+        return { success: true, data: await this.handleTurnStartRequest(appId, args, source) };
+      }
       if (operation === 'turn/start') {
         return { success: true, data: await this.handleTurnStartRequest(appId, args) };
       }
@@ -480,7 +512,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       this.states.delete(appId);
     }
 
-    logger.debug({ appId, command: config.command, args: config.args }, 'ACP initialize started');
+    logger.debug({ appId, argCount: config.args?.length }, 'ACP initialize started');
 
     const env = { ...process.env, ...config.env };
     delete env.AAI_TASK_WEBHOOK_TOKEN;
@@ -503,7 +535,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     });
 
     proc.stderr?.on('data', (data: Buffer) => {
-      logger.debug({ appId, stderr: data.toString().trim() }, 'ACP agent stderr');
+      logger.debug({ appId, stderrBytes: data.length }, 'ACP agent stderr');
     });
 
     const stopped = (): void => {
@@ -585,6 +617,8 @@ export class AcpExecutor implements TaskCapableExecutor {
     if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
       throw new Error('Agent returned a duplicate session ID');
     this.sessionOwners.set(sessionId, appId);
+    if (appId === 'codex' && args.approvalPolicy)
+      this.policies.set(sessionId, String(args.approvalPolicy));
 
     return {
       sessionId,
@@ -594,9 +628,37 @@ export class AcpExecutor implements TaskCapableExecutor {
     };
   }
 
+  private async changeCodexMode(sessionId: string, modeId: string): Promise<unknown> {
+    const appId = 'codex';
+    if (
+      this.sessionOwners.get(sessionId) !== appId ||
+      this.activeTurnIdsBySession.has(sessionId) ||
+      this.coolingDown.has(sessionId)
+    ) {
+      throw new AaiError('INVALID_PARAMS', 'Select an idle Codex session owned by this gateway');
+    }
+    this.changingModes.add(sessionId);
+    try {
+      const data = await this.sendRequest(
+        appId,
+        'session/set_mode',
+        { sessionId, modeId },
+        ACP_SESSION_TIMEOUT_MS
+      );
+      this.policies.set(
+        sessionId,
+        modeId === 'agent' ? 'auto' : modeId === 'workspace-write' ? 'parent' : 'read-only'
+      );
+      return data;
+    } finally {
+      this.changingModes.delete(sessionId);
+    }
+  }
+
   private async handleTurnStartRequest(
     appId: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    resumedFrom?: string
   ): Promise<unknown> {
     assertPromptInput(args);
     const sessionId = requireSessionId(
@@ -605,12 +667,26 @@ export class AcpExecutor implements TaskCapableExecutor {
     );
     if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
       throw new Error('Session belongs to another app');
-    this.sessionOwners.set(sessionId, appId);
+    const notify = delivery(args.notification);
+    const requested = args.approvalPolicy;
+    if (
+      requested !== undefined &&
+      (appId !== 'codex' || (requested !== 'auto' && requested !== 'parent') || resumedFrom)
+    )
+      throw Error('Choose auto or parent on a Codex session or turn/start');
+    const policy = requested ?? this.policies.get(sessionId);
+    const route = args.reviewRoute ?? (policy === 'parent' ? 'parent' : 'native');
+    if (route !== 'parent' && route !== 'native') throw Error('Invalid reviewRoute');
+    if (requested !== undefined && requested !== this.policies.get(sessionId)) {
+      await this.changeCodexMode(sessionId, CODEX_APPROVAL_MODES[requested]);
+    }
     return this.startPromptTurn(
       appId,
       sessionId,
       normalizePromptArgs(args, sessionId),
-      delivery(args.notification)
+      notify,
+      route,
+      resumedFrom
     );
   }
 
@@ -627,6 +703,8 @@ export class AcpExecutor implements TaskCapableExecutor {
   ): Promise<unknown> {
     const turn = this.getPromptTurn(requireTurnId(args));
     const permissionId = requirePermissionId(args);
+    if (turn.takeover && turn.owner?.connectionId !== actor.getStore()?.connectionId)
+      throw Error('Task was taken over by another connection');
     const pending = this.pendingPermissionRequests.get(permissionId);
 
     if (pending?.turnId !== turn.turnId) {
@@ -646,10 +724,19 @@ export class AcpExecutor implements TaskCapableExecutor {
         outcome: decision,
       });
     } catch (err) {
+      this.recordDecision(turn, pending, 'unknown', 'delivery_failed', actor.getStore());
       if (!terminal(turn.status)) this.pendingPermissionRequests.set(permissionId, pending);
       throw err;
     }
 
+    const by = actor.getStore();
+    this.recordDecision(
+      turn,
+      pending,
+      by?.via === 'tool' && turn.reviewRoute === 'parent' ? 'parent' : 'unknown',
+      decision.outcome === 'selected' ? decision.optionId : 'cancelled',
+      by
+    );
     this.removePendingPermissionRequest(turn, permissionId);
     if (!terminal(turn.status)) {
       // Only transition back to running if no more permissions are pending
@@ -697,7 +784,9 @@ export class AcpExecutor implements TaskCapableExecutor {
     appId: string,
     sessionId: string,
     params: Record<string, unknown>,
-    notify: Delivery = { mode: 'auto' }
+    notify: Delivery = { mode: 'auto' },
+    reviewRoute: 'parent' | 'native' = 'native',
+    resumedFrom?: string
   ): Promise<unknown> {
     const turnId = randomUUID();
     const promptMessageId = requireMessageId(params);
@@ -714,6 +803,10 @@ export class AcpExecutor implements TaskCapableExecutor {
       createdAt: Date.now(),
       sequence: 0,
       delivery: notify,
+      owner: actor.getStore(),
+      reviewRoute,
+      resumedFrom,
+      policy: this.policies.get(sessionId),
       deltas: [],
       permissionRequests: [],
       waiters: new Set(),
@@ -765,6 +858,21 @@ export class AcpExecutor implements TaskCapableExecutor {
     kind: 'created' | 'started' | 'progress' | 'status' = 'status'
   ): void {
     turn.sequence = (turn.sequence ?? 0) + 1;
+    if (kind !== 'progress')
+      audit('tasks', {
+        ...turn.owner,
+        taskId: turn.turnId,
+        sessionId: turn.sessionId,
+        app: turn.appId,
+        event: kind,
+        status: turn.status,
+        sequence: turn.sequence,
+        policy: turn.policy,
+        reviewRoute: turn.reviewRoute,
+        resumedFrom: turn.resumedFrom,
+        errorCode: turn.error?.code,
+        diagnostic: turn.diagnostic,
+      });
     this.events.emit({
       kind,
       taskId: turn.turnId,
@@ -781,6 +889,10 @@ export class AcpExecutor implements TaskCapableExecutor {
       taskId: turn.turnId,
       turnId: turn.turnId,
       sessionId: turn.sessionId,
+      ...(turn.reviewRoute ? { reviewRoute: turn.reviewRoute } : {}),
+      ...(turn.resumedFrom ? { resumedFrom: turn.resumedFrom } : {}),
+      ...(turn.reviewTimeouts ? { reviewTimeouts: turn.reviewTimeouts } : {}),
+      ...(turn.diagnostic ? { diagnostic: turn.diagnostic } : {}),
       status: turn.status,
       state: legacy(turn.status),
       done: terminal(turn.status),
@@ -808,6 +920,16 @@ export class AcpExecutor implements TaskCapableExecutor {
     const summary = { ...t };
     for (const key of ['content', 'result', 'deltas', 'pendingContent']) delete summary[key];
     return summary;
+  }
+
+  notificationOwner(id: string): string | undefined {
+    return this.promptTurns.get(id)?.owner?.connectionId;
+  }
+  counts(): { tasks: number; active: number } {
+    return {
+      tasks: this.promptTurns.size + this.recovered.size,
+      active: [...this.promptTurns.values()].filter((t) => !terminal(t.status)).length,
+    };
   }
 
   checkpoint(id: string): Record<string, unknown> | undefined {
@@ -861,6 +983,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         cursor > turn.deltas.length)
     )
       throw new Error('Invalid cursor');
+    const start = performance.now();
     const ms = args.timeoutMs ?? this.pollWaitMs;
     if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 300000)
       throw new Error('timeoutMs must be 0..300000');
@@ -872,7 +995,15 @@ export class AcpExecutor implements TaskCapableExecutor {
           : turn.pendingContent.length > 0));
     const read = (): Record<string, unknown> | undefined =>
       keyOnly
-        ? this.snapshot(turnId, true)
+        ? {
+            ...this.snapshot(turnId, true),
+            waitReason: terminal(turn.status)
+              ? 'terminal'
+              : turn.status === 'input_required'
+                ? 'input_required'
+                : 'timeout',
+            waitedMs: Math.round(performance.now() - start),
+          }
         : this.buildPromptTurnResult(turn, cursor as number | undefined);
     if (ready() || ms === 0) return Promise.resolve(read());
     return new Promise((resolve) => {
@@ -963,6 +1094,24 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
+    const details = error instanceof AaiError ? JSON.stringify(error.data) : '';
+    if (
+      /(?:approval|review|permission|审核|审批).{0,64}(?:timed[ _-]?out|timeout|超时)|(?:timed[ _-]?out|timeout).{0,64}(?:approval|review)/i.test(
+        String(error) + ' ' + details
+      )
+    ) {
+      turn.diagnostic = 'downstream_review_timeout_reported';
+      audit('approvals', {
+        ...turn.owner,
+        app: turn.appId,
+        taskId: turn.turnId,
+        sessionId: turn.sessionId,
+        reviewer: 'unknown',
+        policy: turn.policy,
+        decision: 'downstream_timeout',
+        elapsedMs: Date.now() - turn.createdAt,
+      });
+    }
     this.finishPromptTurn(turn, 'failed', {
       code: 'downstream_error',
       message: error instanceof Error ? error.message : String(error),
@@ -1020,6 +1169,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     for (const [sessionId, owner] of Array.from(this.sessionOwners.entries())) {
       if (owner === appId) {
         this.sessionOwners.delete(sessionId);
+        this.policies.delete(sessionId);
       }
     }
   }
@@ -1182,6 +1332,8 @@ export class AcpExecutor implements TaskCapableExecutor {
     }
 
     pending.turnId = turn.turnId;
+    pending.requestedAt = Date.now();
+    this.recordDecision(turn, pending, 'unknown', 'requested', turn.owner);
     this.pendingPermissionRequests.set(pending.permissionId, pending);
     turn.permissionRequests.push(toGatewayPermissionRequest(pending));
     turn.status = 'input_required';
@@ -1196,7 +1348,77 @@ export class AcpExecutor implements TaskCapableExecutor {
     this.notifyPromptTurnWaiters(turn);
   }
 
+  // codex-acp reports Guardian decisions as tool updates, not permission RPCs.
+  // No action, rationale, command or rawInput/rawOutput belongs in audit records.
+  private captureGuardian(sessionId: string, params: unknown): boolean {
+    const update = (
+      params as {
+        update?: {
+          sessionUpdate?: string;
+          toolCallId?: string;
+          rawInput?: unknown;
+          rawOutput?: unknown;
+        };
+      }
+    )?.update;
+    if (
+      !update ||
+      !['tool_call', 'tool_call_update'].includes(update.sessionUpdate ?? '') ||
+      typeof update.toolCallId !== 'string' ||
+      !update.toolCallId.startsWith('guardian_assessment:')
+    )
+      return false;
+    const turn = this.resolvePromptTurnForUpdate(sessionId, extractUpdateMessageId(params));
+    if (!turn || turn.appId !== 'codex' || terminal(turn.status)) return false;
+    const event = (update.rawOutput ?? update.rawInput) as {
+      reviewId?: string;
+      review?: { status?: string };
+      action?: unknown;
+    };
+    const decision = event?.review?.status;
+    if (
+      !decision ||
+      !['inProgress', 'denied', 'approved', 'aborted', 'timedOut'].includes(decision) ||
+      !event.reviewId ||
+      update.toolCallId !== 'guardian_assessment:' + event.reviewId
+    )
+      return false;
+    const reviews = (turn.reviews ??= new Map());
+    const previous = reviews.get(update.toolCallId);
+    if (previous?.closed || (previous && decision === 'inProgress')) return true;
+    const now = Date.now();
+    const action = JSON.stringify(event.action);
+    const current = previous ?? {
+      start: now,
+      action,
+      attempt: 1 + (action ? [...reviews.values()].filter((r) => r.action === action).length : 0),
+      closed: false,
+    };
+    current.closed = decision !== 'inProgress';
+    reviews.set(update.toolCallId, current);
+    if (decision === 'timedOut') {
+      turn.diagnostic = 'downstream_review_timeout_reported';
+      turn.reviewTimeouts = (turn.reviewTimeouts ?? 0) + 1;
+    }
+    audit('approvals', {
+      ...turn.owner,
+      reviewer: 'auto',
+      via: 'guardian',
+      taskId: turn.turnId,
+      app: turn.appId,
+      sessionId,
+      permissionId: /^[A-Za-z0-9_-]{1,100}$/.test(event.reviewId) ? event.reviewId : '[redacted]',
+      decision,
+      attempt: current.attempt,
+      durationMs: previous ? now - current.start : undefined,
+    });
+    this.recordPromptTurnActivity(turn);
+    if (decision === 'timedOut') this.publish(turn, 'progress');
+    return true;
+  }
+
   private capturePromptUpdate(sessionId: string, params: unknown): void {
+    if (this.captureGuardian(sessionId, params)) return;
     const content = extractUpdateContent(params);
     const taskStatus = extractTaskStatus(params);
     if (content.length === 0 && !taskStatus) {
@@ -1207,7 +1429,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       {
         sessionId,
         contentBlocks: content.length,
-        textPreview: previewContentBlocks(content),
+
         taskStatus: taskStatus?.status,
       },
       'ACP session/update received'
@@ -1297,6 +1519,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
+    turn.reviews?.clear();
     turn.status = state;
     turn.finishedAt = Date.now();
     turn.message = undefined;
@@ -1584,16 +1807,49 @@ export class AcpExecutor implements TaskCapableExecutor {
 
   private clearAllPendingPermissionRequests(turn: PromptTurnState): void {
     for (const req of turn.permissionRequests ?? []) {
+      const pending = this.pendingPermissionRequests.get(req.permissionId);
+      if (pending) this.recordDecision(turn, pending, 'unknown', 'withdrawn', turn.owner);
       this.pendingPermissionRequests.delete(req.permissionId);
     }
     turn.permissionRequests = [];
   }
 
-  private async cancelAllPendingPermissionRequests(turn: PromptTurnState): Promise<void> {
+  private recordDecision(
+    turn: PromptTurnState,
+    pending: PendingPermissionRequest,
+    reviewer: string,
+    decision: string,
+    by?: Actor
+  ): void {
+    audit('approvals', {
+      ...by,
+      app: turn.appId,
+      taskId: turn.turnId,
+      sessionId: turn.sessionId,
+      permissionId: pending.permissionId,
+      policy: turn.policy,
+      reviewer,
+      decision: /^[a-zA-Z0-9_.:-]{1,80}$/.test(decision) ? decision : '[redacted]',
+      durationMs: Date.now() - (pending.requestedAt ?? Date.now()),
+    });
+  }
+
+  private async cancelAllPendingPermissionRequests(
+    turn: PromptTurnState,
+    reviewer = 'unknown'
+  ): Promise<void> {
     const requests = [...(turn.permissionRequests ?? [])];
     for (const req of requests) {
       const pending = this.pendingPermissionRequests.get(req.permissionId);
       if (pending) {
+        this.pendingPermissionRequests.delete(req.permissionId);
+        this.recordDecision(
+          turn,
+          pending,
+          reviewer,
+          'cancelled',
+          reviewer === 'timeout' ? turn.owner : actor.getStore()
+        );
         await this.sendJsonRpcResult(pending.appId, pending.downstreamRequestId, {
           outcome: { outcome: 'cancelled' },
         });
@@ -1625,14 +1881,17 @@ export class AcpExecutor implements TaskCapableExecutor {
         'ACP permission request(s) timed out'
       );
 
-      void this.cancelAllPendingPermissionRequests(liveTurn).then(() => {
-        if (!terminal(liveTurn.status)) {
-          this.finishPromptTurn(liveTurn, 'failed', {
-            code: 'permission_timeout',
-            message: `Permission request(s) not resolved within ${ACP_PERMISSION_TIMEOUT_MS}ms.`,
-          });
-        }
-      });
+      liveTurn.diagnostic = 'gateway_permission_timeout';
+      void this.cancelAllPendingPermissionRequests(liveTurn, 'timeout')
+        .catch(() => logger.warn('Permission cancel delivery failed'))
+        .then(() => {
+          if (!terminal(liveTurn.status)) {
+            this.finishPromptTurn(liveTurn, 'failed', {
+              code: 'permission_timeout',
+              message: `Permission request(s) not resolved within ${ACP_PERMISSION_TIMEOUT_MS}ms.`,
+            });
+          }
+        });
     }, ACP_PERMISSION_TIMEOUT_MS);
   }
 
@@ -2075,10 +2334,6 @@ function truncatePromptText(text: string): string {
   return text.slice(0, ACP_MAX_OUTPUT_CHARS);
 }
 
-function truncateLogPreview(text: string, maxChars = 160): string {
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
-}
-
 function extractResultContent(result: unknown): AcpContentBlock[] {
   return normalizeContentBlocks([result]);
 }
@@ -2174,18 +2429,6 @@ function isContentBlock(value: Record<string, unknown>): boolean {
     default:
       return false;
   }
-}
-
-function previewContentBlocks(blocks: AcpContentBlock[]): string | undefined {
-  const texts = blocks
-    .filter(
-      (block): block is AcpContentBlock & { type: 'text'; text: string } =>
-        typeof block.text === 'string'
-    )
-    .map((block) => block.text)
-    .join('');
-
-  return texts.length > 0 ? truncateLogPreview(texts) : undefined;
 }
 
 function createPendingPermissionRequest(

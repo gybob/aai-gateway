@@ -33,7 +33,19 @@ const session = {
   },
 };
 
+const route = {
+  type: 'string',
+  enum: ['parent', 'native'],
+  description:
+    'parent uses a task handle and notifications, avoiding native permission forms. native allows MCP forms.',
+};
 const taskFields = {
+  reviewRoute: route,
+  resumedFrom: { type: 'string' },
+  reviewTimeouts: { type: 'integer' },
+  diagnostic: { type: 'string' },
+  waitReason: { type: 'string', enum: ['timeout', 'input_required', 'terminal'] },
+  waitedMs: { type: 'integer' },
   taskId: { type: 'string' },
   status: { type: 'string', enum: statuses },
   statusMessage: { type: 'string' },
@@ -56,6 +68,37 @@ const waitMs = {
   description: 'Maximum wait in milliseconds. Use zero for an immediate check.',
 };
 const turnTools: ToolSchema[] = [
+  {
+    name: 'turn/takeover',
+    description:
+      'Claim notifications and approval handling for an active task on this trusted connection. Inspect the returned pending inputs immediately.',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: { taskId: { type: 'string' }, notification: { type: 'object' } },
+    },
+    outputSchema: { type: 'object' },
+  },
+  {
+    name: 'turn/resume',
+    description:
+      'After inspecting an interrupted task and side effects, submit a NEW prompt in a new session once. Never replays the interrupted request.',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId', 'reviewed', 'sessionId', 'prompt'],
+      properties: {
+        taskId: { type: 'string' },
+        reviewed: { type: 'boolean', const: true },
+        sessionId: { type: 'string' },
+        prompt: { type: 'array' },
+        background: { type: 'boolean' },
+        notification: { type: 'object' },
+        reviewRoute: route,
+      },
+    },
+    outputSchema: { type: 'object' },
+  },
+
   ...['status', 'result', 'wait', 'list'].map((method, i) => ({
     name: 'turn/' + method,
     description: [
@@ -94,6 +137,7 @@ const turnTools: ToolSchema[] = [
           type: 'string',
           description: 'The session ID returned by session/new.',
         },
+        reviewRoute: route,
         background: { type: 'boolean', description: 'Request an MCP task when supported.' },
         notification: {
           type: 'object',
@@ -379,7 +423,28 @@ const codexMode: ToolSchema = {
   outputSchema: { type: 'object' },
 };
 
-const codexTools = [codexSession, codexMode, ...turnTools];
+const codexTools: ToolSchema[] = [
+  codexSession,
+  codexMode,
+  ...turnTools.map((tool) =>
+    tool.name !== 'turn/start'
+      ? tool
+      : {
+          ...tool,
+          inputSchema: {
+            ...tool.inputSchema,
+            properties: {
+              ...(tool.inputSchema.properties as Record<string, unknown>),
+              approvalPolicy: {
+                type: 'string',
+                enum: ['auto', 'parent'],
+                description: 'Change an idle session before starting. Persists for later turns.',
+              },
+            },
+          },
+        }
+  ),
+];
 
 export function acpToolSchemas(appId: string): ToolSchema[] {
   return appId === 'codex' ? codexTools : ACP_TOOL_SCHEMAS;

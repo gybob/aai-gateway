@@ -20,13 +20,18 @@ const logLevel = (process.env.AAI_LOG_LEVEL as LogLevel) || config.logLevel || '
 
 // MCP requires stdout to be reserved for JSON-RPC messages only.
 // Logs must go to a file to avoid any interference with MCP protocol.
-const logDir = join(getAaiHomeDir(), 'logs');
+const profile = process.argv[2] === '--daemon' ? process.argv[3] : '';
+export const logDir = join(
+  getAaiHomeDir(),
+  'logs',
+  profile && /^[a-zA-Z0-9_-]{1,32}$/.test(profile) ? profile : 'stdio-' + process.pid
+);
 const activeLogFile = join(logDir, 'gateway.log');
 
 // Ensure log directory exists
 try {
   if (!existsSync(logDir)) {
-    mkdirSync(logDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true, mode: 0o700 });
   }
 } catch {
   // Ignore errors if we can't create log dir
@@ -41,19 +46,24 @@ function createLoggerDestination(): pino.DestinationStream {
   }
 }
 
-export const logger = pino({
-  level: logLevel,
-  messageKey: 'message',
-  timestamp: () => `,"time":"${formatLocalTimestamp()}"`,
-  formatters: {
-    level(label) {
-      return { level: label };
+export const logger = pino(
+  {
+    level: logLevel,
+    messageKey: 'message',
+    timestamp: () => `,"time":"${formatLocalTimestamp()}"`,
+    formatters: {
+      level(label) {
+        return { level: label };
+      },
+    },
+    base: {
+      service: 'aai-gateway',
+      pid: process.pid,
+      profile,
     },
   },
-  base: {
-    service: 'aai-gateway',
-  },
-}, createLoggerDestination());
+  createLoggerDestination()
+);
 
 export function createChildLogger(context: LogContext): pino.Logger {
   return logger.child(context);
