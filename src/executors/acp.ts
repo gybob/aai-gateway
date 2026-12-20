@@ -347,7 +347,8 @@ export class AcpExecutor implements TaskCapableExecutor {
           }
           throw new Error('Archived task is no longer active');
         }
-      } else {
+      } else if (operation !== 'turn/start' && operation !== 'turn/resume') {
+        // Starting a replacement adapter cannot restore an old ACP session.
         await this.ensureInitialized(appId, config);
       }
 
@@ -677,8 +678,15 @@ export class AcpExecutor implements TaskCapableExecutor {
       args,
       'ACP turn/start requires args.sessionId. Call session/new first, then pass the returned sessionId to turn/start.'
     );
-    if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
-      throw new Error('Session belongs to another app');
+    const owner = this.sessionOwners.get(sessionId);
+    if (!owner) {
+      throw new AaiError(
+        'NOT_FOUND',
+        'Session not found on this worker. Call session/new and use the new sessionId. No task was created.',
+        { code: 'session_not_found' }
+      );
+    }
+    if (owner !== appId) throw new Error('Session belongs to another app');
     const notify = delivery(args.notification);
     const requested = args.approvalPolicy;
     if (
@@ -830,7 +838,6 @@ export class AcpExecutor implements TaskCapableExecutor {
     this.promptTurns.set(turnId, turn);
     this.publish(turn, 'created');
     this.bindMessageIdToTurn(sessionId, promptMessageId, turn);
-    this.sessionOwners.set(sessionId, appId);
 
     const activeTurnId = this.activeTurnIdsBySession.get(sessionId);
     if (activeTurnId || this.coolingDown.has(sessionId)) {

@@ -171,6 +171,13 @@ export class AaiGatewayServer {
             caller
           )
         );
+        if (
+          payload.tool === 'turn/start' &&
+          result.structuredContent?.success === false &&
+          result.structuredContent.code === 'session_not_found'
+        ) {
+          return this.toCallToolResult({ ...result, isError: true });
+        }
         if (['turn/status', 'turn/result', 'turn/wait', 'turn/poll'].includes(payload.tool)) {
           const id = (result.structuredContent?.data as Record<string, unknown>)?.taskId;
           if (typeof id === 'string') transport.allow(id);

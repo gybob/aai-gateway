@@ -203,6 +203,15 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
     const { sessionId } = (await call('session/new', { cwd: env.HOME })).structuredContent.data;
     return call('turn/start', { sessionId, background, prompt: [{ type: 'text', text }] });
   };
+  const invalid = await call('turn/start', {
+    sessionId: 'previous-worker',
+    background: true,
+    prompt: [{ type: 'text', text: 'must not execute' }],
+  });
+  assert.equal(invalid.isError, true);
+  assert.equal(invalid.structuredContent.code, 'session_not_found');
+  assert.notEqual(invalid.resultType, 'task');
+  assert.equal(invalid.taskId, undefined);
   const { taskId, resultType } = await start('ask');
   assert.equal(resultType, 'task');
   const missing = await req(
@@ -376,6 +385,17 @@ test(
     await once(worker, 'exit');
     await launch();
     const c = await connect();
+    const stale = await c.raw('turn/start', {
+      sessionId: incomplete.sessionId,
+      background: true,
+      prompt: [{ type: 'text', text: 'must not execute' }],
+    });
+    assert.equal(stale.isError, true);
+    assert.equal(stale.structuredContent.success, false);
+    assert.equal(stale.structuredContent.code, 'session_not_found');
+    assert.match(stale.structuredContent.error, /session\/new/);
+    assert.equal(stale.structuredContent.data, undefined);
+    assert.equal((await c.call('turn/list', {})).tasks.length, 2);
     assert.equal((await c.call('turn/result', { taskId })).content[0].text, 'fixture ok');
     assert.equal(
       (await c.call('turn/status', { taskId: incomplete.taskId })).error.code,

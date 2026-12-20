@@ -318,7 +318,7 @@ Version 2 runs on Node 20+ and keeps the v1 SDK for downstream MCP clients. The 
 ### Start and observe
 
 1. Call `aai:exec` with `{"app":"codex","tool":"session/new","args":{"cwd":"/absolute/project","approvalPolicy":"parent"}}`. Omit the Codex-only policy to keep the adapter default. `auto` selects `agent` and `parent` selects `workspace-write`. Use `session/set_mode` between turns only.
-2. Call `turn/start` with that session ID and an ACP prompt array. Different sessions run concurrently. Turns on the same session queue in order.
+2. Call `turn/start` with that session ID and an ACP prompt array. If this worker has no live registration for the session, the call immediately returns `isError: true` with `code: "session_not_found"` and no task ID, even for background requests. Check existing tasks before starting a new session with `session/new`. Different sessions run concurrently. Turns on the same session queue in order.
 3. For a normal tool response, retain the returned `taskId`. The legacy alias `turnId` still works. The table below lists the `tool` and `args` fields for subsequent `aai:exec` calls with the same `app`.
 
 | Tool | Arguments | Effect |

@@ -291,6 +291,29 @@ describe('Codex session approvals', () => {
     });
   });
 
+  it('rejects a stale Codex session before adapter startup, mode changes or task creation', async () => {
+    const { run, send, executor } = setup();
+    const emit = vi.fn();
+    executor.events.subscribe(emit);
+    for (const background of [true, false]) {
+      const result = await run('turn/start', {
+        sessionId: 'previous-worker',
+        approvalPolicy: 'parent',
+        prompt: [{ type: 'text', text: 'hello' }],
+        background,
+      });
+      expect(result).toMatchObject({
+        success: false,
+        code: 'session_not_found',
+        error: expect.stringContaining('session/new'),
+      });
+    }
+    expect(executor['ensureInitialized']).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    expect(executor.counts().tasks).toBe(0);
+  });
+
   it('only switches idle sessions and blocks prompts until the mode is acknowledged', async () => {
     const { send, run, executor } = setup();
     const change = (): Result => run('session/set_mode', { sessionId: 's', modeId: 'agent' });
