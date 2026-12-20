@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
+import {
+  TaskEvents,
+  delivery,
+  legacy,
+  retentionMs,
+  terminal,
+  type Delivery,
+  type TaskStatus,
+} from '../core/task-events.js';
 import { AaiError } from '../errors/errors.js';
 import type { AppCapabilities } from '../types/capabilities.js';
 import type {
@@ -13,10 +22,11 @@ import { logger } from '../utils/logger.js';
 import { validateArgs, formatValidationErrors } from '../utils/schema-validator.js';
 import { AAI_GATEWAY_NAME, AAI_GATEWAY_VERSION } from '../version.js';
 
-import { ACP_TOOL_SCHEMAS } from './acp-tool-schemas.js';
+import { acpToolSchemas, CODEX_APPROVAL_MODES } from './acp-tool-schemas.js';
 import type { ExecutionObserver, TaskCapableExecutor } from './events.js';
 
 interface PendingRequest {
+  appId: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
@@ -27,11 +37,16 @@ interface PendingRequest {
 
 type AcpContentBlock = Record<string, unknown> & { type: string };
 
-type GatewayTurnState = 'running' | 'waiting_permission' | 'completed' | 'failed' | 'cancelled';
+function timeout(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isSafeInteger(value) && value > 0 && value <= 2147483647 ? value : fallback;
+}
 
 interface GatewayTurnError {
   code: string;
   message: string;
+  /** The downstream JSON-RPC error's `data`, verbatim: agents put the real cause here. */
+  data?: unknown;
 }
 
 interface GatewayPermissionOption {
@@ -63,8 +78,13 @@ interface PromptTurnState {
   outputText: string;
   content: AcpContentBlock[];
   pendingContent: AcpContentBlock[];
-  done: boolean;
-  state: GatewayTurnState;
+  status: TaskStatus;
+  createdAt: number;
+  sequence: number;
+  delivery: Delivery;
+  deltas: AcpContentBlock[];
+  lastProgress?: number;
+  truncated?: boolean;
   message?: string;
   error?: GatewayTurnError;
   stopReason?: string | null;
@@ -114,9 +134,9 @@ interface ProcessState {
 const ACP_INITIALIZE_TIMEOUT_MS = 30000;
 const ACP_SESSION_TIMEOUT_MS = 30000;
 const ACP_POLL_WAIT_MS = 30000;
-const ACP_TURN_INACTIVITY_TIMEOUT_MS = 10 * 60_000;
+const ACP_TURN_INACTIVITY_TIMEOUT_MS = timeout('AAI_TURN_IDLE_MS', 600000);
 const ACP_MAX_OUTPUT_CHARS = 200_000;
-const ACP_PERMISSION_TIMEOUT_MS = 5 * 60_000;
+const ACP_PERMISSION_TIMEOUT_MS = timeout('AAI_PERMISSION_MS', 300000);
 const ACP_TURN_TRANSITION_DELAY_MS = 2_000;
 const ACP_EMPTY_TURN_THRESHOLD_MS = 1_000;
 
@@ -133,8 +153,8 @@ function toToolSchemaReference(schema: {
 /**
  * Validate arguments against ACP tool schema
  */
-function validateAcpArgs(tool: string, args: Record<string, unknown>): void {
-  const schema = ACP_TOOL_SCHEMAS.find((s) => s.name === tool);
+function validateAcpArgs(appId: string, tool: string, args: Record<string, unknown>): void {
+  const schema = acpToolSchemas(appId).find((s) => s.name === tool);
   if (!schema) {
     return; // No schema defined for this tool
   }
@@ -156,6 +176,9 @@ function validateAcpArgs(tool: string, args: Record<string, unknown>): void {
  */
 export class AcpExecutor implements TaskCapableExecutor {
   readonly protocol = 'acp-agent';
+  readonly events = new TaskEvents();
+  readonly recovered = new Map<string, Record<string, unknown>>();
+  private initializing = new Map<string, Promise<unknown>>();
   private states = new Map<string, ProcessState>();
   private pendingRequests = new Map<string, PendingRequest>();
   private promptTurns = new Map<string, PromptTurnState>();
@@ -163,6 +186,8 @@ export class AcpExecutor implements TaskCapableExecutor {
   private activeTurnIdsBySession = new Map<string, string>();
   private trackedTurnIdsBySessionAndMessage = new Map<string, string>();
   private queuedTurnIdsBySession = new Map<string, string[]>();
+  private coolingDown = new Set<string>();
+  private changingModes = new Set<string>();
   private sessionOwners = new Map<string, string>();
   private requestId = 0;
   private turnCleanupInterval?: NodeJS.Timeout;
@@ -182,10 +207,10 @@ export class AcpExecutor implements TaskCapableExecutor {
    * ACP tools are hardcoded
    */
   async loadAppCapabilities(
-    _appId: string,
+    appId: string,
     _config: AcpAgentConfig & AcpExecutorConfig
   ): Promise<AppCapabilities> {
-    const tools = ACP_TOOL_SCHEMAS.map((schema) => ({
+    const tools = acpToolSchemas(appId).map((schema) => ({
       name: schema.name,
       description: schema.description ?? '',
       inputSchema: schema.inputSchema ?? { type: 'object' as const, properties: {} },
@@ -221,10 +246,73 @@ export class AcpExecutor implements TaskCapableExecutor {
     args: Record<string, unknown>
   ): Promise<ExecutionResult> {
     try {
-      validateAcpArgs(operation, args);
+      if (operation.startsWith('turn/') && args.taskId !== undefined) {
+        if (args.turnId !== undefined && args.turnId !== args.taskId)
+          throw new Error('Conflicting turnId and taskId');
+        args = { ...args, turnId: args.taskId };
+      }
+      validateAcpArgs(appId, operation, args);
+      if (operation === 'session/new' && appId !== 'codex' && args.approvalPolicy !== undefined) {
+        throw new AaiError('INVALID_PARAMS', 'approvalPolicy is only supported for Codex sessions');
+      }
+      if (operation === 'turn/list') {
+        const tasks = [...this.promptTurns.values()]
+          .filter((t) => t.appId === appId)
+          .map((t) => this.summary(t));
+        for (const t of this.recovered.values())
+          if (t.app === appId) tasks.push(this.summaryFromArchive(t));
+        return {
+          success: true,
+          data: { tasks: tasks.filter((t) => !args.sessionId || args.sessionId === t.sessionId) },
+        };
+      }
+      if (
+        [
+          'turn/poll',
+          'turn/status',
+          'turn/result',
+          'turn/wait',
+          'turn/respondPermission',
+          'turn/cancel',
+        ].includes(operation)
+      ) {
+        const id = requireTurnId(args);
+        const task = this.snapshot(id, operation === 'turn/result');
+        if (!task || task.app !== appId) throw new Error('Unknown task for this app');
+        if (operation === 'turn/status' || operation === 'turn/result')
+          return { success: true, data: task };
+        if (!this.promptTurns.has(id)) {
+          if (operation === 'turn/wait') return { success: true, data: this.snapshot(id, true) };
+          if (operation === 'turn/poll') {
+            const saved = this.recovered.get(id)!;
+            const cursor = args.cursor;
+            if (
+              cursor !== undefined &&
+              (typeof cursor !== 'number' ||
+                !Number.isSafeInteger(cursor) ||
+                cursor < 0 ||
+                cursor > Number(saved.cursor))
+            )
+              throw new Error('Invalid cursor');
+            const content =
+              typeof cursor === 'number'
+                ? (saved.deltas as AcpContentBlock[]).slice(cursor)
+                : saved.pendingContent;
+            if (cursor === undefined) saved.pendingContent = [];
+            return { success: true, data: { ...task, content } };
+          }
+          throw new Error('Archived task is no longer active');
+        }
+      } else {
+        await this.ensureInitialized(appId, config);
+      }
 
-      await this.ensureInitialized(appId, config);
-
+      if (operation === 'turn/wait') {
+        return {
+          success: true,
+          data: await this.waitForPromptTurn(appId, requireTurnId(args), args, true),
+        };
+      }
       if (operation === 'prompt') {
         throw new AaiError(
           'INVALID_PARAMS',
@@ -234,6 +322,41 @@ export class AcpExecutor implements TaskCapableExecutor {
 
       if (operation === 'session/new') {
         return { success: true, data: await this.handleSessionNewRequest(appId, args) };
+      }
+
+      if (
+        appId === 'codex' &&
+        (operation === 'session/set_mode' || operation === 'turn/start') &&
+        typeof args.sessionId === 'string' &&
+        this.changingModes.has(args.sessionId)
+      ) {
+        throw new AaiError('INVALID_PARAMS', 'Wait for the Codex mode change to finish');
+      }
+
+      if (appId === 'codex' && operation === 'session/set_mode') {
+        const sessionId = requireSessionId(args);
+        if (
+          this.sessionOwners.get(sessionId) !== appId ||
+          this.activeTurnIdsBySession.has(sessionId) ||
+          this.coolingDown.has(sessionId)
+        ) {
+          throw new AaiError(
+            'INVALID_PARAMS',
+            'Select an idle Codex session owned by this gateway'
+          );
+        }
+        this.changingModes.add(sessionId);
+        try {
+          const data = await this.sendRequest(
+            appId,
+            operation,
+            { sessionId, modeId: args.modeId },
+            ACP_SESSION_TIMEOUT_MS
+          );
+          return { success: true, data };
+        } finally {
+          this.changingModes.delete(sessionId);
+        }
       }
 
       if (operation === 'session/prompt') {
@@ -332,6 +455,21 @@ export class AcpExecutor implements TaskCapableExecutor {
     appId: string,
     config: AcpAgentConfig & AcpExecutorConfig
   ): Promise<unknown> {
+    const pending = this.initializing.get(appId);
+    if (pending) return pending;
+    const ready = this.initializeAgent(appId, config);
+    this.initializing.set(appId, ready);
+    try {
+      return await ready;
+    } finally {
+      this.initializing.delete(appId);
+    }
+  }
+
+  private async initializeAgent(
+    appId: string,
+    config: AcpAgentConfig & AcpExecutorConfig
+  ): Promise<unknown> {
     const state = this.states.get(appId);
     if (state?.initialized && state.initializeResult) {
       return state.initializeResult;
@@ -344,10 +482,13 @@ export class AcpExecutor implements TaskCapableExecutor {
 
     logger.debug({ appId, command: config.command, args: config.args }, 'ACP initialize started');
 
+    const env = { ...process.env, ...config.env };
+    delete env.AAI_TASK_WEBHOOK_TOKEN;
+    delete env.AAI_TASK_WEBHOOK_URL;
     const proc = spawn(config.command, config.args ?? [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: config.cwd,
-      env: { ...process.env, ...config.env },
+      env,
     });
 
     const nextState: ProcessState = {
@@ -358,17 +499,20 @@ export class AcpExecutor implements TaskCapableExecutor {
     this.states.set(appId, nextState);
 
     proc.stdout?.on('data', (data: Buffer) => {
-      this.handleMessage(appId, data.toString());
+      if (this.states.get(appId) === nextState) this.handleMessage(appId, data.toString());
     });
 
     proc.stderr?.on('data', (data: Buffer) => {
       logger.debug({ appId, stderr: data.toString().trim() }, 'ACP agent stderr');
     });
 
-    proc.on('exit', () => {
+    const stopped = (): void => {
+      if (this.states.get(appId) !== nextState) return;
       this.states.delete(appId);
       this.clearPromptTurnsForLocal(appId);
-    });
+    };
+    proc.once('exit', stopped);
+    proc.once('error', stopped);
 
     const initializeResult = await this.sendRequest(
       appId,
@@ -410,7 +554,6 @@ export class AcpExecutor implements TaskCapableExecutor {
     appId: string,
     args: Record<string, unknown>
   ): Promise<unknown> {
-    validateAcpArgs('session/new', args);
     const normalizedArgs = normalizeSessionNewArgs(args);
 
     const created = (await this.sendRequest(
@@ -429,6 +572,18 @@ export class AcpExecutor implements TaskCapableExecutor {
       throw new AaiError('INTERNAL_ERROR', 'ACP session/new did not return a sessionId');
     }
 
+    // Never return a usable session until the requested review mode is acknowledged.
+    if (appId === 'codex' && args.approvalPolicy !== undefined) {
+      const modeId = CODEX_APPROVAL_MODES[args.approvalPolicy as keyof typeof CODEX_APPROVAL_MODES];
+      await this.sendRequest(
+        appId,
+        'session/set_mode',
+        { sessionId, modeId },
+        ACP_SESSION_TIMEOUT_MS
+      );
+    }
+    if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
+      throw new Error('Agent returned a duplicate session ID');
     this.sessionOwners.set(sessionId, appId);
 
     return {
@@ -443,29 +598,33 @@ export class AcpExecutor implements TaskCapableExecutor {
     appId: string,
     args: Record<string, unknown>
   ): Promise<unknown> {
-    validateAcpArgs('turn/start', args);
     assertPromptInput(args);
     const sessionId = requireSessionId(
       args,
       'ACP turn/start requires args.sessionId. Call session/new first, then pass the returned sessionId to turn/start.'
     );
+    if (this.sessionOwners.has(sessionId) && this.sessionOwners.get(sessionId) !== appId)
+      throw new Error('Session belongs to another app');
     this.sessionOwners.set(sessionId, appId);
-    return this.startPromptTurn(appId, sessionId, normalizePromptArgs(args, sessionId));
+    return this.startPromptTurn(
+      appId,
+      sessionId,
+      normalizePromptArgs(args, sessionId),
+      delivery(args.notification)
+    );
   }
 
   private async handleTurnPollRequest(
     appId: string,
     args: Record<string, unknown>
   ): Promise<unknown> {
-    validateAcpArgs('turn/poll', args);
-    return this.waitForPromptTurn(appId, requireTurnId(args));
+    return this.waitForPromptTurn(appId, requireTurnId(args), args);
   }
 
   private async handleTurnRespondPermissionRequest(
     _appId: string,
     args: Record<string, unknown>
   ): Promise<unknown> {
-    validateAcpArgs('turn/respondPermission', args);
     const turn = this.getPromptTurn(requireTurnId(args));
     const permissionId = requirePermissionId(args);
     const pending = this.pendingPermissionRequests.get(permissionId);
@@ -475,25 +634,33 @@ export class AcpExecutor implements TaskCapableExecutor {
       return {
         turnId: turn.turnId,
         accepted: false,
-        reason: turn.done ? 'turn_finished' : 'expired',
+        reason: terminal(turn.status) ? 'turn_finished' : 'expired',
       };
     }
 
     const decision = normalizePermissionDecision(args.decision, pending);
-    await this.sendJsonRpcResult(pending.appId, pending.downstreamRequestId, {
-      outcome: decision,
-    });
+    // Claim the request before yielding to another concurrent reviewer.
+    this.pendingPermissionRequests.delete(permissionId);
+    try {
+      await this.sendJsonRpcResult(pending.appId, pending.downstreamRequestId, {
+        outcome: decision,
+      });
+    } catch (err) {
+      if (!terminal(turn.status)) this.pendingPermissionRequests.set(permissionId, pending);
+      throw err;
+    }
 
     this.removePendingPermissionRequest(turn, permissionId);
-    if (!turn.done) {
+    if (!terminal(turn.status)) {
       // Only transition back to running if no more permissions are pending
       if (turn.permissionRequests.length === 0) {
-        turn.state = 'running';
+        turn.status = 'working';
         this.clearPermissionTimer(turn);
       }
       turn.message = 'Permission response sent downstream.';
       turn.lastTouchedAt = Date.now();
       this.recordPromptTurnActivity(turn);
+      this.publish(turn);
       this.notifyPromptTurnWaiters(turn);
     }
 
@@ -511,7 +678,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     const turn = this.getPromptTurn(turnId);
     const isActiveTurn = this.activeTurnIdsBySession.get(turn.sessionId) === turn.turnId;
 
-    if (turn.done) {
+    if (terminal(turn.status)) {
       return this.buildTurnCancelResult(turn, false);
     }
 
@@ -529,7 +696,8 @@ export class AcpExecutor implements TaskCapableExecutor {
   private async startPromptTurn(
     appId: string,
     sessionId: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    notify: Delivery = { mode: 'auto' }
   ): Promise<unknown> {
     const turnId = randomUUID();
     const promptMessageId = requireMessageId(params);
@@ -542,8 +710,11 @@ export class AcpExecutor implements TaskCapableExecutor {
       outputText: '',
       content: [],
       pendingContent: [],
-      done: false,
-      state: 'running',
+      status: 'working',
+      createdAt: Date.now(),
+      sequence: 0,
+      delivery: notify,
+      deltas: [],
       permissionRequests: [],
       waiters: new Set(),
       lastTouchedAt: Date.now(),
@@ -552,11 +723,12 @@ export class AcpExecutor implements TaskCapableExecutor {
       message: 'Waiting to start.',
     };
     this.promptTurns.set(turnId, turn);
+    this.publish(turn, 'created');
     this.bindMessageIdToTurn(sessionId, promptMessageId, turn);
     this.sessionOwners.set(sessionId, appId);
 
     const activeTurnId = this.activeTurnIdsBySession.get(sessionId);
-    if (activeTurnId) {
+    if (activeTurnId || this.coolingDown.has(sessionId)) {
       const queued = this.queuedTurnIdsBySession.get(sessionId) ?? [];
       queued.push(turnId);
       this.queuedTurnIdsBySession.set(sessionId, queued);
@@ -565,20 +737,17 @@ export class AcpExecutor implements TaskCapableExecutor {
       this.launchPromptTurn(turn);
     }
 
-    return {
-      turnId: turn.turnId,
-      sessionId: turn.sessionId,
-      state: turn.state,
-    };
+    return this.summary(turn);
   }
 
   private launchPromptTurn(turn: PromptTurnState): void {
-    turn.state = 'running';
+    turn.status = 'working';
     turn.message = 'Turn started.';
     turn.startedAt = Date.now();
     turn.lastTouchedAt = Date.now();
     this.recordPromptTurnActivity(turn);
     this.activeTurnIdsBySession.set(turn.sessionId, turn.turnId);
+    this.publish(turn, 'started');
 
     try {
       const request = this.sendRequest(turn.appId, 'session/prompt', turn.params, 0);
@@ -591,41 +760,146 @@ export class AcpExecutor implements TaskCapableExecutor {
     }
   }
 
-  private waitForPromptTurn(_appId: string, turnId: string): Promise<unknown> {
-    const turn = this.getPromptTurn(turnId);
-    if (turn.done) {
-      return Promise.resolve(this.buildPromptTurnResult(turn));
-    }
+  private publish(
+    turn: PromptTurnState,
+    kind: 'created' | 'started' | 'progress' | 'status' = 'status'
+  ): void {
+    turn.sequence = (turn.sequence ?? 0) + 1;
+    this.events.emit({
+      kind,
+      taskId: turn.turnId,
+      app: turn.appId,
+      status: turn.status,
+      sequence: turn.sequence,
+      delivery: turn.delivery ?? { mode: 'auto' },
+    });
+  }
 
+  private summary(turn: PromptTurnState): Record<string, unknown> {
+    return {
+      app: turn.appId,
+      taskId: turn.turnId,
+      turnId: turn.turnId,
+      sessionId: turn.sessionId,
+      status: turn.status,
+      state: legacy(turn.status),
+      done: terminal(turn.status),
+      phase: terminal(turn.status)
+        ? 'finished'
+        : turn.status === 'input_required'
+          ? 'waiting'
+          : turn.startedAt
+            ? 'executing'
+            : 'queued',
+      createdAt: new Date(turn.createdAt ?? turn.lastTouchedAt).toISOString(),
+      lastUpdatedAt: new Date(turn.finishedAt ?? turn.lastTouchedAt).toISOString(),
+      ttlMs: retentionMs,
+      pollIntervalMs: 2000,
+      sequence: turn.sequence ?? 0,
+      cursor: turn.deltas?.length ?? 0,
+      ...(turn.truncated ? { truncated: true } : {}),
+      ...(turn.message ? { message: turn.message, statusMessage: turn.message } : {}),
+      ...(turn.stopReason !== undefined ? { stopReason: turn.stopReason } : {}),
+      ...(turn.error ? { error: { ...turn.error } } : {}),
+    };
+  }
+
+  private summaryFromArchive(t: Record<string, unknown>): Record<string, unknown> {
+    const summary = { ...t };
+    for (const key of ['content', 'result', 'deltas', 'pendingContent']) delete summary[key];
+    return summary;
+  }
+
+  checkpoint(id: string): Record<string, unknown> | undefined {
+    const t = this.promptTurns.get(id);
+    if (!t) return;
+    return {
+      ...this.summary(t),
+      content: t.content,
+      deltas: t.deltas,
+      pendingContent: t.pendingContent,
+    };
+  }
+
+  snapshot(id: string, full = false): Record<string, unknown> | undefined {
+    const t = this.promptTurns.get(id);
+    if (!t) {
+      const archived = this.recovered.get(id);
+      return archived
+        ? full
+          ? {
+              ...this.summaryFromArchive(archived),
+              content: archived.content,
+              result: { content: archived.content },
+            }
+          : this.summaryFromArchive(archived)
+        : undefined;
+    }
+    const content = full ? t.content.map((b) => ({ ...b })) : [];
+    return {
+      ...this.summary(t),
+      ...(full ? { content, result: { content } } : {}),
+      ...(t.permissionRequests?.length
+        ? { permissionRequests: structuredClone(t.permissionRequests) }
+        : {}),
+    };
+  }
+
+  private waitForPromptTurn(
+    _appId: string,
+    turnId: string,
+    args: Record<string, unknown> = {},
+    keyOnly = false
+  ): Promise<unknown> {
+    const turn = this.getPromptTurn(turnId);
+    const cursor = args.cursor;
+    if (
+      cursor !== undefined &&
+      (typeof cursor !== 'number' ||
+        !Number.isSafeInteger(cursor) ||
+        cursor < 0 ||
+        cursor > turn.deltas.length)
+    )
+      throw new Error('Invalid cursor');
+    const ms = args.timeoutMs ?? this.pollWaitMs;
+    if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 300000)
+      throw new Error('timeoutMs must be 0..300000');
+    const ready = (): boolean =>
+      turn.status !== 'working' ||
+      (!keyOnly &&
+        (typeof cursor === 'number'
+          ? turn.deltas.length > cursor
+          : turn.pendingContent.length > 0));
+    const read = (): Record<string, unknown> | undefined =>
+      keyOnly
+        ? this.snapshot(turnId, true)
+        : this.buildPromptTurnResult(turn, cursor as number | undefined);
+    if (ready() || ms === 0) return Promise.resolve(read());
     return new Promise((resolve) => {
-      const wake = () => {
+      const finish = (): void => {
         clearTimeout(timer);
         turn.waiters.delete(wake);
-        resolve(this.buildPromptTurnResult(this.getPromptTurn(turnId)));
+        resolve(read());
       };
-
-      const timer = setTimeout(() => {
-        turn.waiters.delete(wake);
-        resolve(this.buildPromptTurnResult(this.getPromptTurn(turnId)));
-      }, this.pollWaitMs);
-
+      const wake = (): void => {
+        if (ready()) finish();
+        else turn.waiters.add(wake);
+      };
+      const timer = setTimeout(finish, ms);
       turn.waiters.add(wake);
     });
   }
 
-  private buildPromptTurnResult(turn: PromptTurnState): Record<string, unknown> {
-    const content = this.takePendingTurnContent(turn);
+  private buildPromptTurnResult(turn: PromptTurnState, cursor?: number): Record<string, unknown> {
+    const content =
+      cursor === undefined
+        ? this.takePendingTurnContent(turn)
+        : turn.deltas.slice(cursor).map((b) => ({ ...b }));
     return {
-      turnId: turn.turnId,
-      sessionId: turn.sessionId,
-      done: turn.done,
-      state: turn.state,
-      ...(turn.message ? { message: turn.message } : {}),
-      ...(turn.permissionRequests?.length > 0
-        ? { permissionRequests: turn.permissionRequests.map((r) => ({ ...r })) }
+      ...this.summary(turn),
+      ...(turn.permissionRequests?.length
+        ? { permissionRequests: structuredClone(turn.permissionRequests) }
         : {}),
-      ...(turn.stopReason !== undefined ? { stopReason: turn.stopReason } : {}),
-      ...(turn.error ? { error: { ...turn.error } } : {}),
       content,
     };
   }
@@ -635,11 +909,10 @@ export class AcpExecutor implements TaskCapableExecutor {
     cancelled: boolean
   ): Record<string, unknown> {
     return {
-      turnId: turn.turnId,
-      sessionId: turn.sessionId,
+      ...this.summary(turn),
       accepted: cancelled,
-      done: turn.done,
-      state: turn.state,
+      done: terminal(turn.status),
+      state: legacy(turn.status),
     };
   }
 
@@ -649,7 +922,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
-    if (turn.done) {
+    if (terminal(turn.status)) {
       this.handleSettledPromptResponseAfterLocalFinish(turn);
       return;
     }
@@ -685,7 +958,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
-    if (turn.done) {
+    if (terminal(turn.status)) {
       this.handleSettledPromptResponseAfterLocalFinish(turn);
       return;
     }
@@ -693,6 +966,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     this.finishPromptTurn(turn, 'failed', {
       code: 'downstream_error',
       message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof AaiError && error.data !== undefined ? { data: error.data } : {}),
     });
   }
 
@@ -716,12 +990,18 @@ export class AcpExecutor implements TaskCapableExecutor {
   }
 
   private clearPromptTurnsForLocal(appId: string): void {
+    for (const [id, pending] of this.pendingRequests) {
+      if (pending.appId !== appId) continue;
+      clearTimeout(pending.timer);
+      this.pendingRequests.delete(id);
+      pending.reject(new Error('ACP agent stopped'));
+    }
     for (const turn of Array.from(this.promptTurns.values())) {
       if (turn.appId !== appId) {
         continue;
       }
 
-      if (!turn.done) {
+      if (!terminal(turn.status)) {
         this.finishPromptTurn(
           turn,
           'cancelled',
@@ -734,7 +1014,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         );
       }
 
-      this.removePromptTurn(turn.turnId);
+      // Keep terminal results readable until normal retention cleanup.
     }
 
     for (const [sessionId, owner] of Array.from(this.sessionOwners.entries())) {
@@ -783,12 +1063,23 @@ export class AcpExecutor implements TaskCapableExecutor {
             }, timeoutMs)
           : undefined;
       this.pendingRequests.set(String(id), {
+        appId,
         resolve: (value) => {
           logger.debug({ appId, method }, 'ACP request completed');
           resolve(value);
         },
         reject: (error) => {
-          logger.error({ appId, method, error: error?.message ?? error }, 'ACP request failed');
+          logger.error(
+            {
+              appId,
+              method,
+              error: error?.message ?? error,
+              ...(error instanceof AaiError && error.data !== undefined
+                ? { errorData: error.data }
+                : {}),
+            },
+            'ACP request failed'
+          );
           reject(error);
         },
         timer,
@@ -814,14 +1105,18 @@ export class AcpExecutor implements TaskCapableExecutor {
 
       try {
         const message = JSON.parse(trimmed) as JsonRpcMessage;
-        this.dispatchMessage(message);
+        this.dispatchMessage(message, appId);
       } catch (err) {
         logger.warn({ appId, line: trimmed, err }, 'Failed to parse ACP message');
       }
     }
   }
 
-  private dispatchMessage(message: JsonRpcMessage): void {
+  private dispatchMessage(message: JsonRpcMessage, source?: string): void {
+    if (source && 'method' in message) {
+      const sessionId = extractSessionId(message.params);
+      if (sessionId && this.sessionOwners.get(sessionId) !== source) return;
+    }
     if (isJsonRpcRequest(message) && message.method === 'session/request_permission') {
       void this.handlePermissionRequest(message).catch((err) => {
         logger.warn(
@@ -834,7 +1129,7 @@ export class AcpExecutor implements TaskCapableExecutor {
 
     if ('id' in message && !('method' in message)) {
       const pending = this.pendingRequests.get(String(message.id));
-      if (!pending) {
+      if (!pending || (source && pending.appId !== source)) {
         return;
       }
 
@@ -879,7 +1174,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
-    if (!turn || turn.done) {
+    if (!turn || terminal(turn.status)) {
       await this.sendJsonRpcResult(pending.appId, pending.downstreamRequestId, {
         outcome: { outcome: 'cancelled' },
       });
@@ -889,7 +1184,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     pending.turnId = turn.turnId;
     this.pendingPermissionRequests.set(pending.permissionId, pending);
     turn.permissionRequests.push(toGatewayPermissionRequest(pending));
-    turn.state = 'waiting_permission';
+    turn.status = 'input_required';
     turn.message = `Waiting for ${turn.permissionRequests.length} permission(s).`;
     turn.lastTouchedAt = Date.now();
     if (turn.inactivityTimer) {
@@ -897,6 +1192,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       turn.inactivityTimer = undefined;
     }
     this.startPermissionTimer(turn);
+    this.publish(turn);
     this.notifyPromptTurnWaiters(turn);
   }
 
@@ -923,7 +1219,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       return;
     }
 
-    if (turn.done) {
+    if (terminal(turn.status)) {
       return;
     }
 
@@ -943,6 +1239,10 @@ export class AcpExecutor implements TaskCapableExecutor {
     }
 
     if (contentChanged) {
+      if (Date.now() - (turn.lastProgress ?? 0) >= 1000) {
+        turn.lastProgress = Date.now();
+        this.publish(turn, 'progress');
+      }
       this.notifyPromptTurnWaiters(turn);
     }
   }
@@ -957,15 +1257,21 @@ export class AcpExecutor implements TaskCapableExecutor {
           continue;
         }
 
+        const remaining = ACP_MAX_OUTPUT_CHARS - turn.outputText.length;
+        if (merged.deltaText.length > remaining) turn.truncated = true;
+        const delta = merged.deltaText.slice(0, remaining);
+        if (!delta) continue;
+        (turn.deltas ??= []).push({ ...block, text: delta });
         turn.outputText = merged.mergedText;
-        appendAccumulatedContentBlock(turn.content, { ...block, text: merged.deltaText });
-        appendAccumulatedContentBlock(turn.pendingContent, { ...block, text: merged.deltaText });
+        appendAccumulatedContentBlock(turn.content, { ...block, text: delta });
+        appendAccumulatedContentBlock(turn.pendingContent, { ...block, text: delta });
         changed = true;
         continue;
       }
 
       const appended = appendAccumulatedContentBlock(turn.content, block);
       if (appended) {
+        (turn.deltas ??= []).push({ ...block });
         appendAccumulatedContentBlock(turn.pendingContent, block);
       }
       changed = appended || changed;
@@ -987,12 +1293,11 @@ export class AcpExecutor implements TaskCapableExecutor {
     advanceQueue = true,
     releaseSessionBinding = true
   ): void {
-    if (turn.done) {
+    if (terminal(turn.status)) {
       return;
     }
 
-    turn.done = true;
-    turn.state = state;
+    turn.status = state;
     turn.finishedAt = Date.now();
     turn.message = undefined;
     turn.error = error;
@@ -1026,9 +1331,11 @@ export class AcpExecutor implements TaskCapableExecutor {
         durationMs: turn.startedAt ? Date.now() - turn.startedAt : undefined,
         outputChars: turn.outputText.length,
         ...(error ? { error: error.message } : {}),
+        ...(error?.data !== undefined ? { errorData: error.data } : {}),
       },
       'ACP session/prompt turn finished'
     );
+    this.publish(turn);
     this.notifyPromptTurnWaiters(turn);
   }
 
@@ -1050,7 +1357,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     }
 
     const nextTurn = this.promptTurns.get(nextTurnId);
-    if (!nextTurn || nextTurn.done) {
+    if (!nextTurn || terminal(nextTurn.status)) {
       this.launchNextPromptTurn(sessionId);
       return;
     }
@@ -1117,13 +1424,13 @@ export class AcpExecutor implements TaskCapableExecutor {
       turn.inactivityTimer = undefined;
     }
 
-    if (turn.state === 'waiting_permission') {
+    if (turn.status === 'input_required') {
       return;
     }
 
     turn.inactivityTimer = setTimeout(() => {
       const nextTurn = this.promptTurns.get(turn.turnId);
-      if (!nextTurn || nextTurn.done || nextTurn.state === 'waiting_permission') {
+      if (!nextTurn || terminal(nextTurn.status) || nextTurn.status === 'input_required') {
         return;
       }
 
@@ -1142,7 +1449,7 @@ export class AcpExecutor implements TaskCapableExecutor {
   }
 
   private async handlePromptTurnInactivityTimeout(turn: PromptTurnState): Promise<void> {
-    if (turn.done || turn.state === 'waiting_permission') {
+    if (terminal(turn.status) || turn.status === 'input_required') {
       return;
     }
 
@@ -1208,7 +1515,11 @@ export class AcpExecutor implements TaskCapableExecutor {
       if (advanceQueue) {
         // Delay launching the next turn after cancel/timeout to let downstream finish cleanup
         if (turn.finishedAsCancelOrTimeout) {
-          setTimeout(() => this.launchNextPromptTurn(turn.sessionId), ACP_TURN_TRANSITION_DELAY_MS);
+          this.coolingDown.add(turn.sessionId);
+          setTimeout(() => {
+            this.coolingDown.delete(turn.sessionId);
+            this.launchNextPromptTurn(turn.sessionId);
+          }, ACP_TURN_TRANSITION_DELAY_MS).unref();
         } else {
           this.launchNextPromptTurn(turn.sessionId);
         }
@@ -1300,7 +1611,7 @@ export class AcpExecutor implements TaskCapableExecutor {
     turn.permissionTimer = setTimeout(() => {
       turn.permissionTimer = undefined;
       const liveTurn = this.promptTurns.get(turn.turnId);
-      if (!liveTurn || liveTurn.done || liveTurn.state !== 'waiting_permission') {
+      if (!liveTurn || terminal(liveTurn.status) || liveTurn.status !== 'input_required') {
         return;
       }
 
@@ -1315,7 +1626,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       );
 
       void this.cancelAllPendingPermissionRequests(liveTurn).then(() => {
-        if (!liveTurn.done) {
+        if (!terminal(liveTurn.status)) {
           this.finishPromptTurn(liveTurn, 'failed', {
             code: 'permission_timeout',
             message: `Permission request(s) not resolved within ${ACP_PERMISSION_TIMEOUT_MS}ms.`,
@@ -1405,12 +1716,17 @@ export class AcpExecutor implements TaskCapableExecutor {
     let cleaned = 0;
 
     for (const [turnId, turn] of this.promptTurns) {
-      if (turn.done && turn.finishedAt && turn.finishedAt < cutoff) {
+      if (terminal(turn.status) && turn.finishedAt && turn.finishedAt < cutoff) {
         this.removePromptTurn(turnId);
         cleaned++;
       }
     }
 
+    for (const [id, t] of this.recovered)
+      if (Date.parse(String(t.lastUpdatedAt)) < cutoff) {
+        this.recovered.delete(id);
+        cleaned++;
+      }
     return cleaned;
   }
 }

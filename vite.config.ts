@@ -14,7 +14,7 @@ export default defineConfig({
     rollupOptions: {
       external: [
         /^node:/,
-        /^@modelcontextprotocol\/sdk(?:\/.*)?$/,
+        /^@modelcontextprotocol\//,
         /^ajv(?:\/.*)?$/,
         /^zod(?:\/.*)?$/,
         /^pino(?:\/.*)?$/,

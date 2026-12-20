@@ -40,3 +40,5 @@ export type {
   Registry,
   CacheEntry,
 } from './types/storage.js';
+
+export type { TaskEvent, TaskStatus, Delivery } from './core/task-events.js';

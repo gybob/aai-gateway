@@ -28,6 +28,10 @@ describe('ACP guide metadata', () => {
     expect(guide).toContain(`set \`app\` to "${appId}"`);
     expect(guide).not.toContain('No description provided.');
     expect(guide).toContain('### session/new');
+    expect(guide).toContain('### session/set_mode');
+    expect(guide).toContain('"approvalPolicy": "auto"');
+    expect(guide).toContain('waiting_permission');
+    expect(guide).toContain('allow_once');
     expect(guide).toContain('### turn/start');
     expect(guide).toContain('### turn/respondPermission');
     expect(guide).toContain('Create a new persistent session');
@@ -232,6 +236,91 @@ describe('App policy and agent overrides', () => {
   });
 });
 
+describe('Codex session approvals', () => {
+  type Result = ReturnType<AcpExecutor['execute']>;
+  function setup(): {
+    executor: AcpExecutor;
+    send: ReturnType<typeof vi.fn>;
+    run: (tool: string, args: Record<string, unknown>, app?: string) => Result;
+  } {
+    const executor = new AcpExecutor();
+    const send = vi.fn().mockResolvedValueOnce({ sessionId: 's' }).mockResolvedValue({});
+    Object.assign(executor, { ensureInitialized: vi.fn(), sendRequest: send });
+    const run = (tool: string, args: Record<string, unknown>, app = 'codex'): Result =>
+      executor.execute(app, descriptor.access.config, tool, args);
+    return { executor, send, run };
+  }
+
+  it.each([
+    ['auto', 'agent'],
+    ['parent', 'workspace-write'],
+  ])('applies %s before returning the session', async (approvalPolicy, modeId) => {
+    const { send, run } = setup();
+    expect(await run('session/new', { cwd: '/tmp', approvalPolicy })).toMatchObject({
+      success: true,
+      data: { sessionId: 's' },
+    });
+    expect(send.mock.calls).toEqual([
+      ['codex', 'session/new', { cwd: '/tmp', mcpServers: [] }, expect.any(Number)],
+      ['codex', 'session/set_mode', { sessionId: 's', modeId }, expect.any(Number)],
+    ]);
+  });
+
+  it('keeps adapter defaults and rejects unsupported policies before creating a session', async () => {
+    const { executor, send, run } = setup();
+    for (const app of ['opencode', 'claude']) {
+      const caps = await executor.loadAppCapabilities(app, descriptor.access.config);
+      expect(JSON.stringify(caps)).not.toMatch(/approvalPolicy|session\/set_mode/);
+      expect(
+        (await run('session/new', { cwd: '/tmp', approvalPolicy: 'parent' }, app)).success
+      ).toBe(false);
+    }
+    expect((await run('session/new', { cwd: '/tmp', approvalPolicy: 'never' })).success).toBe(
+      false
+    );
+    expect((await run('session/new', { cwd: '/tmp' })).success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not silently fall back when the adapter rejects parent review', async () => {
+    const { send, run } = setup();
+    send.mockRejectedValueOnce(new Error('mode unavailable'));
+    expect(await run('session/new', { cwd: '/tmp', approvalPolicy: 'parent' })).toMatchObject({
+      success: false,
+      error: 'mode unavailable',
+    });
+  });
+
+  it('only switches idle sessions and blocks prompts until the mode is acknowledged', async () => {
+    const { send, run, executor } = setup();
+    const change = (): Result => run('session/set_mode', { sessionId: 's', modeId: 'agent' });
+    expect((await change()).success).toBe(false);
+    await run('session/new', { cwd: '/tmp' });
+    expect(
+      (await run('session/set_mode', { sessionId: 's', modeId: 'agent-full-access' })).success
+    ).toBe(false);
+    const active = executor['activeTurnIdsBySession'];
+    active.set('s', 'turn');
+    expect((await change()).success).toBe(false);
+    active.clear();
+    let finish!: () => void;
+    send.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      })
+    );
+    const pending = change();
+    await Promise.resolve();
+    expect((await change()).success).toBe(false);
+    expect(
+      (await run('turn/start', { sessionId: 's', prompt: [{ type: 'text', text: 'hello' }] })).error
+    ).toContain('mode change');
+    finish();
+    expect((await pending).success).toBe(true);
+    expect((await change()).success).toBe(true);
+  });
+});
+
 describe('ACP executor validation', () => {
   it('returns a clear schema reference when session/new params are invalid', async () => {
     const executor = new AcpExecutor();
@@ -246,6 +335,11 @@ describe('ACP executor validation', () => {
         type: 'object',
         required: ['cwd'],
         properties: {
+          approvalPolicy: {
+            type: 'string',
+            enum: ['auto', 'parent'],
+            description: expect.any(String),
+          },
           cwd: {
             type: 'string',
             description: 'Absolute working directory for the session.',
@@ -271,8 +365,7 @@ describe('ACP prompt polling aggregation', () => {
       outputText: '',
       content: [],
       pendingContent: [],
-      done: false,
-      state: 'running',
+      status: 'working',
       permissionRequests: [],
       waiters: new Set(),
       lastTouchedAt: Date.now(),
@@ -291,8 +384,7 @@ describe('ACP prompt polling aggregation', () => {
       outputText: '',
       content: [],
       pendingContent: [],
-      done: false,
-      state: 'running',
+      status: 'working',
       waiters: new Set(),
       lastTouchedAt: Date.now(),
       lastUpdateAt: Date.now(),
@@ -300,7 +392,7 @@ describe('ACP prompt polling aggregation', () => {
     } as any;
 
     executor.appendPromptTurnContent(turn, [{ type: 'text', text: '1' }]);
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-1',
       sessionId: 'session-1',
       done: false,
@@ -309,7 +401,7 @@ describe('ACP prompt polling aggregation', () => {
     });
 
     executor.appendPromptTurnContent(turn, [{ type: 'text', text: '1+' }]);
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-1',
       sessionId: 'session-1',
       done: false,
@@ -318,7 +410,7 @@ describe('ACP prompt polling aggregation', () => {
     });
 
     executor.appendPromptTurnContent(turn, [{ type: 'text', text: '1+1 等于 2。' }]);
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-1',
       sessionId: 'session-1',
       done: false,
@@ -336,15 +428,14 @@ describe('ACP prompt polling aggregation', () => {
       outputText: '',
       content: [],
       pendingContent: [],
-      done: false,
-      state: 'running',
+      status: 'working',
       waiters: new Set(),
       lastTouchedAt: Date.now(),
       lastUpdateAt: Date.now(),
       params: {},
     } as any;
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-2',
       sessionId: 'session-2',
       done: false,
@@ -368,7 +459,7 @@ describe('ACP prompt polling aggregation', () => {
       },
     });
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-3',
       sessionId: 'session-3',
       done: false,
@@ -392,7 +483,7 @@ describe('ACP prompt polling aggregation', () => {
       },
     });
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-4',
       sessionId: 'session-4',
       done: false,
@@ -426,7 +517,7 @@ describe('ACP prompt polling aggregation', () => {
       },
     });
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-status-flip',
       sessionId: 'session-status-flip',
       done: false,
@@ -448,13 +539,43 @@ describe('ACP prompt polling aggregation', () => {
 
     executor.completePromptTurn(turn.turnId, {});
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-ack',
       sessionId: 'session-ack',
       done: true,
       state: 'completed',
       stopReason: null,
       content: [],
+    });
+  });
+
+  it('keeps the downstream JSON-RPC error data when session/prompt fails', () => {
+    const executor = new AcpExecutor() as any;
+    const turn = createTurn({ turnId: 'turn-err', sessionId: 'session-err' });
+
+    executor.promptTurns.set(turn.turnId, turn);
+    executor.activeTurnIdsBySession.set(turn.sessionId, turn.turnId);
+
+    const rejected = new Promise((_resolve, reject) => {
+      executor.pendingRequests.set('42', { resolve: () => undefined, reject });
+    });
+    rejected.catch((error) => executor.failPromptTurn(turn.turnId, error));
+
+    const downstreamData = {
+      message: "The 'some-model' model is not supported when using Codex with a ChatGPT account.",
+      codex_error_info: 'other',
+    };
+    executor.dispatchMessage({
+      jsonrpc: '2.0',
+      id: 42,
+      error: { code: -32603, message: 'Internal error', data: downstreamData },
+    });
+
+    return rejected.catch(() => {
+      expect(executor.buildPromptTurnResult(turn)).toMatchObject({
+        state: 'failed',
+        error: { code: 'downstream_error', message: 'Internal error', data: downstreamData },
+      });
     });
   });
 
@@ -474,7 +595,7 @@ describe('ACP prompt polling aggregation', () => {
       content: [{ type: 'text', text: 'ACP_OK' }],
     });
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-final',
       sessionId: 'session-final',
       done: true,
@@ -545,7 +666,7 @@ describe('ACP prompt polling aggregation', () => {
     });
     const permissionId = 'perm-1';
 
-    turn.state = 'waiting_permission';
+    turn.status = 'input_required';
     turn.permissionRequests = [
       {
         permissionId,
@@ -581,7 +702,7 @@ describe('ACP prompt polling aggregation', () => {
     expect(executor.sendJsonRpcResult).toHaveBeenCalledWith(appId, 9, {
       outcome: { outcome: 'selected', optionId: 'allow_once' },
     });
-    expect(turn.state).toBe('running');
+    expect(turn.status).toBe('working');
     expect(turn.permissionRequests).toEqual([]);
   });
 
@@ -605,7 +726,7 @@ describe('ACP prompt polling aggregation', () => {
     vi.advanceTimersByTime(10 * 60_000);
     await Promise.resolve();
 
-    expect(executor.buildPromptTurnResult(turn)).toEqual({
+    expect(executor.buildPromptTurnResult(turn)).toMatchObject({
       turnId: 'turn-5',
       sessionId: 'session-5',
       done: true,
@@ -628,7 +749,7 @@ describe('ACP prompt polling aggregation', () => {
     const executor = new AcpExecutor() as any;
     executor.sendNotification = vi.fn().mockResolvedValue(undefined);
     executor.launchPromptTurn = vi.fn((turn: any) => {
-      turn.state = 'running';
+      turn.status = 'working';
       turn.message = 'Turn started.';
       executor.activeTurnIdsBySession.set(turn.sessionId, turn.turnId);
     });
@@ -659,9 +780,9 @@ describe('ACP prompt polling aggregation', () => {
     vi.advanceTimersByTime(10 * 60_000);
     await Promise.resolve();
 
-    expect(activeTurn.done).toBe(true);
+    expect(activeTurn.status).toBe('failed');
     expect(executor.activeTurnIdsBySession.get(activeTurn.sessionId)).toBe(activeTurn.turnId);
-    expect(queuedTurn.state).toBe('running');
+    expect(queuedTurn.status).toBe('working');
 
     executor.capturePromptUpdate(activeTurn.sessionId, {
       sessionId: activeTurn.sessionId,
@@ -671,7 +792,7 @@ describe('ACP prompt polling aggregation', () => {
       },
     });
 
-    expect(executor.buildPromptTurnResult(queuedTurn)).toEqual({
+    expect(executor.buildPromptTurnResult(queuedTurn)).toMatchObject({
       turnId: 'turn-next',
       sessionId: 'session-shared',
       done: false,
@@ -686,7 +807,7 @@ describe('ACP prompt polling aggregation', () => {
     vi.advanceTimersByTime(2_000);
 
     expect(executor.activeTurnIdsBySession.get(activeTurn.sessionId)).toBe(queuedTurn.turnId);
-    expect(queuedTurn.state).toBe('running');
+    expect(queuedTurn.status).toBe('working');
   });
 });
 

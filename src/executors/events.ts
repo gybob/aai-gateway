@@ -2,7 +2,7 @@ import type { ExecutionResult } from '../types/index.js';
 
 import type { Executor } from './interface.js';
 
-export type ExecutionTaskStatus = 'queued' | 'working' | 'completed' | 'failed' | 'cancelled';
+export type ExecutionTaskStatus = import('../core/task-events.js').TaskStatus;
 
 export interface ExecutionObserver {
   onProgress?(event: { progress?: number; message?: string }): void | Promise<void>;

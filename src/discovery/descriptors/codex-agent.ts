@@ -22,7 +22,7 @@ export const descriptor: AaiJson = {
     protocol: 'acp-agent',
     config: {
       command: 'npx',
-      args: ['-y', '@zed-industries/codex-acp'],
+      args: ['-y', '@agentclientprotocol/codex-acp'],
     },
   },
   exposure: {

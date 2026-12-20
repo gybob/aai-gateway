@@ -5,43 +5,72 @@
  * and delegates all business logic to Gateway (core/gateway.ts).
  */
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { hasTaskClientCapabilityV2 } from '@modelcontextprotocol/ext-tasks/core/v2';
 import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
+  Server,
+  ProtocolError,
+  type ListToolsResult,
   type CallToolResult,
-} from '@modelcontextprotocol/sdk/types.js';
+} from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 
 import { Gateway, type GatewayTextResult } from '../core/gateway.js';
 import { normalizeArgumentsWithSchema } from '../core/parsers.js';
 import { AaiError } from '../errors/errors.js';
-import type { CallerContext } from '../types/caller.js';
+import { getAcpExecutor } from '../executors/acp.js';
 import { logger } from '../utils/logger.js';
 import { AAI_GATEWAY_NAME, AAI_GATEWAY_VERSION } from '../version.js';
 
+import { installTasks, TaskTransport } from './tasks.js';
+
 const TOOLS_CHANGING_OPERATIONS = new Set([
-  'mcp:import', 'skill:import', 'disableApp', 'enableApp', 'removeApp', 'updateAppConfig',
+  'mcp:import',
+  'skill:import',
+  'disableApp',
+  'enableApp',
+  'removeApp',
+  'updateAppConfig',
 ]);
 
 export class AaiGatewayServer {
-  private readonly server: Server;
+  private readonly servers = new Set<Server>();
   private readonly gateway = new Gateway();
-  private callerContext?: CallerContext;
+
   private stopGenerationWatcher?: () => void;
   private shuttingDown = false;
 
-  constructor() {
-    this.server = new Server(
-      { name: AAI_GATEWAY_NAME, version: AAI_GATEWAY_VERSION },
-      {
-        capabilities: {
-          tools: { listChanged: true },
-          logging: {},
-        },
-      }
+  attach(transport: TaskTransport): void {
+    const unsubscribe = getAcpExecutor().events.subscribe((e) => transport.deliver(e));
+    let active: Server | undefined;
+    serveStdio(
+      ({ era }) => {
+        if (active) this.servers.delete(active);
+        const server = new Server(
+          { name: AAI_GATEWAY_NAME, version: AAI_GATEWAY_VERSION },
+          {
+            capabilities: {
+              tools: { listChanged: true },
+              logging: {},
+              ...(era === 'modern' ? { extensions: { 'io.modelcontextprotocol/tasks': {} } } : {}),
+              ...(process.env.AAI_CLAUDE_CHANNEL === '1'
+                ? { experimental: { 'claude/channel': {} } }
+                : {}),
+            },
+          }
+        );
+        active = server;
+        this.servers.add(server);
+        this.setupHandlers(server, transport, era === 'modern');
+        return server;
+      },
+      { transport, onerror: (error) => logger.warn({ err: error }, 'MCP transport error') }
     );
-    this.setupHandlers();
+    const close = transport.onclose;
+    transport.onclose = (): void => {
+      unsubscribe();
+      if (active) this.servers.delete(active);
+      close?.();
+    };
   }
 
   async initialize(): Promise<void> {
@@ -53,8 +82,7 @@ export class AaiGatewayServer {
 
   async start(): Promise<void> {
     await this.initialize();
-    const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+    this.attach(new TaskTransport());
     logger.info('AAI Gateway started (stdio)');
 
     // The gateway lives exactly as long as its client. The stdio transport does not
@@ -66,10 +94,9 @@ export class AaiGatewayServer {
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
       process.once(signal, () => void this.shutdown(signal));
     }
-    this.server.onclose = () => void this.shutdown('server closed');
   }
 
-  private async shutdown(reason: string): Promise<void> {
+  async shutdown(reason: string): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     logger.info({ reason }, 'AAI Gateway shutting down');
@@ -88,20 +115,31 @@ export class AaiGatewayServer {
   // MCP Protocol Handlers
   // ============================================================
 
-  private setupHandlers(): void {
-    this.server.oninitialized = () => {
-      const clientVersion = this.server.getClientVersion();
-      this.callerContext = this.gateway.createCallerContext(clientVersion);
-    };
-
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
-      const tools = await this.gateway.listTools(this.requireCaller());
-      return { tools };
+  private setupHandlers(server: Server, transport: TaskTransport, modern: boolean): void {
+    const callerFor = (
+      envelope?: Record<string, unknown>
+    ): ReturnType<Gateway['createCallerContext']> =>
+      this.gateway.createCallerContext(
+        (envelope?.['io.modelcontextprotocol/clientInfo'] as
+          | { name: string; version: string }
+          | undefined) ?? server.getClientVersion()
+      );
+    if (modern)
+      installTasks(server, async (app, tool, args, env) => {
+        const response = await this.gateway.handleExec('task', app, tool, args, callerFor(env));
+        const body = response.structuredContent;
+        if (!body?.success)
+          throw new ProtocolError(-32602, String(body?.error ?? 'Task unavailable'));
+        if (typeof args.turnId === 'string') transport.allow(args.turnId);
+        return body.data as Record<string, unknown>;
+      });
+    server.setRequestHandler('tools/list', async (_request, ctx) => {
+      const tools = await this.gateway.listTools(callerFor(ctx.mcpReq.envelope));
+      return { tools } as ListToolsResult;
     });
-
-    this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    server.setRequestHandler('tools/call', async (request, ctx) => {
       const { name, arguments: rawArgs } = request.params;
-      const caller = this.requireCaller();
+      const caller = callerFor(ctx.mcpReq.envelope);
 
       // Normalize args against tool schema if available
       const toolDef = this.gateway.getGatewayToolDefinition(name);
@@ -113,21 +151,33 @@ export class AaiGatewayServer {
 
       // app:<id> → guide
       if (name.startsWith('app:')) {
-        return this.toCallToolResult(
-          await this.gateway.handleAppGuide(name.slice(4), caller)
-        );
+        return this.toCallToolResult(await this.gateway.handleAppGuide(name.slice(4), caller));
       }
 
       // aai:exec → dispatch
       if (name === 'aai:exec') {
         const payload = args as { app?: string; tool: string; args?: Record<string, unknown> };
         const result = await this.gateway.handleExec(
-          extra.requestId,
+          ctx.mcpReq.id,
           payload.app,
           payload.tool,
           payload.args ?? {},
           caller
         );
+        if (['turn/status', 'turn/result', 'turn/wait', 'turn/poll'].includes(payload.tool)) {
+          const id = (result.structuredContent?.data as Record<string, unknown>)?.taskId;
+          if (typeof id === 'string') transport.allow(id);
+        }
+        if (payload.tool === 'turn/start') {
+          const id = (result.structuredContent?.data as Record<string, unknown>)?.taskId;
+          if (typeof id === 'string')
+            transport.track(
+              id,
+              modern &&
+                payload.args?.background === true &&
+                hasTaskClientCapabilityV2({ _meta: ctx.mcpReq.envelope })
+            );
+        }
         if (TOOLS_CHANGING_OPERATIONS.has(payload.tool) && !result.isError) {
           await this.gateway.bumpGeneration();
           await this.notifyToolsListChanged();
@@ -150,7 +200,7 @@ export class AaiGatewayServer {
         name === 'getAppConfig' ||
         name === 'updateAppConfig'
       ) {
-        const toolArgs = (args) ?? {};
+        const toolArgs = args ?? {};
         let result: GatewayTextResult;
 
         switch (name) {
@@ -198,19 +248,9 @@ export class AaiGatewayServer {
   // Helpers
   // ============================================================
 
-  private requireCaller(): CallerContext {
-    if (this.callerContext) return this.callerContext;
-    return {
-      id: 'unknown-client',
-      name: 'Unknown Client',
-      transport: 'mcp',
-      type: 'unknown',
-    };
-  }
-
   private async notifyToolsListChanged(): Promise<void> {
     try {
-      await this.server.sendToolListChanged();
+      await Promise.all([...this.servers].map((s) => s.sendToolListChanged()));
       logger.debug('Sent tools/listChanged notification');
     } catch (error) {
       logger.error({ err: error }, 'Failed to send tools/listChanged notification');

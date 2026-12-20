@@ -1,16 +1,16 @@
 /**
  * Turn Cleanup Background Task
  *
- * Cleans up turns that were finished but not polled by clients.
+ * Expires completed turns independently of reads.
  * Runs periodically to remove turns older than the retention period.
  */
 
 import { getAcpExecutor } from '../../executors/acp.js';
 import { logger } from '../../utils/logger.js';
+import { retentionMs as TURN_RETENTION_MS } from '../task-events.js';
 
 import type { BackgroundTask } from './task-manager.js';
 
-const TURN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 export class TurnCleanupTask implements BackgroundTask {

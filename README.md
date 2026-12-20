@@ -102,7 +102,7 @@ Once installed, just tell your Agent what you want to do.
 | `removeApp` | Remove an Agent App |
 | `aai:exec` | Execute a specific tool within an Agent App |
 
-Each imported Agent App generates an **`app_<app-id>`** tool that returns the full operation guide and tool list when called.
+Each imported Agent App generates an **`app:<app-id>`** tool that returns the full operation guide and tool list when called.
 
 ### Preset Agent Apps (auto-discovered when locally installed)
 
@@ -111,6 +111,31 @@ Each imported Agent App generates an **`app_<app-id>`** tool that returns the fu
 | `claude` | Claude Code | AI coding assistant for code editing, analysis, and development |
 | `codex` | Codex | OpenAI-powered AI coding assistant |
 | `opencode` | OpenCode | AI development assistant for editing files and running commands |
+
+---
+
+## Background tasks and skill routing
+
+Version 2 requires Node.js 20+. Use `session/new` to create a session, then pass the following arguments to `aai:exec`. For Codex, choose `approvalPolicy: "auto"` for automatic review or `"parent"` for caller review. Both keep the workspace sandbox.
+
+```json
+{
+  "app": "codex",
+  "tool": "turn/start",
+  "args": {
+    "sessionId": "<sessionId>",
+    "prompt": [{ "type": "text", "text": "Run the tests and summarize failures." }],
+    "background": true,
+    "notification": { "mode": "auto" }
+  }
+}
+```
+
+On a compatible MCP Tasks connection the host follows the task. Other clients receive a `taskId`. Call `turn/wait` for completion or input, `turn/poll` for progress, and `turn/result` for repeatable reads. For parent review, use `background: false` and answer `input_required` via `turn/respondPermission`. A native task may prompt the user instead.
+
+To continue after disconnect, run `aai-gateway --daemon work` separately and configure the MCP client to launch `aai-gateway --attach work` (Unix, Node.js 22.13+). Only trusted clients should share a profile. The default stdio process exits with its client.
+
+Imported skills keep their original files. Choose native MCP tools or look up `app:<id>` and call `aai:exec` according to the local installation. Use one route per action. [Notifications and recovery](docs/architecture.md#async-tasks)
 
 ---
 

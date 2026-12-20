@@ -58,7 +58,7 @@ The gateway exposes each downstream app as a one-line summary tool (`app:<appId>
 
 ### ACP Executor State Machine
 
-`src/executors/acp.ts` manages prompt turns through states: `running` → `waiting_permission` → `completed`/`failed`. Key concepts:
+`src/executors/acp.ts` manages prompt turns using MCP task states `working`, `input_required`, `completed`, `failed` and `cancelled`. Key concepts:
 - **PromptTurnState**: Tracks each turn's output, timers, permission requests
 - **Session binding**: One active turn per session, others queued
 - **Inactivity timeout**: Fails turns with no activity within the timeout window

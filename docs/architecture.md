@@ -48,7 +48,9 @@ aai-gateway/
 │   ├── guides/                  # Guide generation
 │   │   └── app-guide-generator.ts
 │   ├── mcp/                     # MCP protocol layer
-│   │   └── server.ts           # Thin MCP server (protocol only)
+│   │   ├── server.ts           # MCP request dispatch
+│   │   ├── tasks.ts            # Tasks extension and notification transport
+│   │   └── daemon.ts           # Optional shared Unix worker
 │   ├── types/                   # Type definitions
 │   │   ├── index.ts
 │   │   ├── aai-json.ts         # Core AaiJson interface
@@ -81,7 +83,7 @@ Exports public APIs: `Gateway`, `createGatewayServer()`, `seedPrebuiltDescriptor
 
 ### 2.2 MCP Server Layer (`src/mcp/server.ts`)
 
-Thin protocol layer (~170 lines). Handles only MCP protocol concerns:
+Protocol entry point with task and transport adapters. Handles only MCP protocol concerns:
 
 - Creates `Gateway` instance and delegates all business logic
 - `setupHandlers()` maps MCP requests to Gateway methods
@@ -308,3 +310,44 @@ Two directories:
 | Retention | Duration |
 |-----------|----------|
 | Finished turn cleanup | 7 days |
+
+## Async tasks
+
+Version 2 runs on Node 20+ and keeps the v1 SDK for downstream MCP clients. The inbound v2 SDK accepts legacy stdio handshakes and the 2026-07-28 per-request envelope. The asynchronous API covers ACP turns, including Codex, Claude and OpenCode. Imported MCP tools and skill reads keep their existing synchronous contracts.
+
+### Start and observe
+
+1. Call `aai:exec` with `{"app":"codex","tool":"session/new","args":{"cwd":"/absolute/project","approvalPolicy":"parent"}}`. Omit the Codex-only policy to keep the adapter default. `auto` selects `agent` and `parent` selects `workspace-write`. Use `session/set_mode` between turns only.
+2. Call `turn/start` with that session ID and an ACP prompt array. Different sessions run concurrently. Turns on the same session queue in order.
+3. For a normal tool response, retain the returned `taskId`. The legacy alias `turnId` still works. The table below lists the `tool` and `args` fields for subsequent `aai:exec` calls with the same `app`.
+
+| Tool | Arguments | Effect |
+|---|---|---|
+| `turn/status` | `{"taskId":"…" }` | Immediate metadata and pending permission requests |
+| `turn/list` | `{}` or `{"sessionId":"…"}` | All retained tasks for this app, optionally filtered |
+| `turn/poll` | `{"taskId":"…","cursor":0,"timeoutMs":30000}` | Non-consuming delta read from a block offset. Use the returned cursor next time. Omitting cursor drains the legacy shared unread buffer. |
+| `turn/wait` | `{"taskId":"…","timeoutMs":30000}` | Wait for input or termination, then return a snapshot. A timeout returns current state without stopping execution. Poll and wait accept 0–300000 ms. |
+| `turn/result` | `{"taskId":"…"}` | Repeatable snapshot with `result.content`, including partial output. Text is capped at 200000 characters. Check `truncated`. |
+| `turn/respondPermission` | `{"taskId":"…","permissionId":"…","decision":{"type":"select","optionId":"allow_once"}}` | Review the actual options first. Use `{"type":"cancel"}` to reject a request. |
+| `turn/cancel` | `{"taskId":"…"}` | Cancel a queued or active turn |
+
+`status` is authoritative. `working` and `input_required` map to legacy `state` values `running` and `waiting_permission`. Only `completed`, `failed` and `cancelled` set `done`. Check `phase` for queued work. An ACP tool update does not finish the enclosing prompt. Collect every legacy delta or use the repeatable result. Prefer cursor reads across reconnects.
+
+### Delivery and review
+
+- A client declaring `io.modelcontextprotocol/tasks` on MCP 2026-07-28 can set `background: true` inside `turn/start` arguments. It receives a native task handle, follows `tasks/get`, and can send `tasks/update` or `tasks/cancel`. Legacy clients still receive an ordinary turn handle. See the [Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+- To subscribe, pass `notifications.taskIds` to `subscriptions/listen` and check the acknowledged IDs. On reconnect, read each task first. Listen for `notifications/tasks` and use `tasks/get` after subscribing to cover races. The standard stream carries detailed task results. Cancel the subscription with `notifications/cancelled`. Task cancellation is a separate operation.
+- Native `input_required` uses elicitation forms keyed by permission ID. For model-led review, keep `background: false` and use `turn/respondPermission`. Check authorization and the exact command. Default to single-use approvals and ask the user before sensitive actions. Set `AAI_PERMISSION_MS` or `AAI_TURN_IDLE_MS` on the gateway to override the five- and ten-minute defaults.
+- The optional `notification` field on `turn/start` accepts `{"mode":"auto","events":["input_required","completed","failed","cancelled"]}`. The filter controls channel and webhook hints. Native subscriptions and polling are independent. `poll` disables hints. Check task state after a hint and deduplicate by event ID and sequence.
+- Set `AAI_CLAUDE_CHANNEL=1` only on a trusted host and explicitly enable the server in [Claude Code Channels](https://code.claude.com/docs/en/channels-reference). With `auto`, the gateway emits hints to that connection for non-native turns. Use `channel` to opt in explicitly. The client must stay connected and accept channel events.
+- To use `webhook`, the operator supplies `AAI_TASK_WEBHOOK_URL` (HTTPS or loopback HTTP) and optionally `AAI_TASK_WEBHOOK_TOKEN` (Bearer). Never put credentials in tool arguments. The destination is fixed at the host. Delivery sends only app, status, taskId, eventId and sequence. Redirects are disabled. Transport failures, 429 and 5xx get up to two retries. Missed notifications do not invalidate results.
+
+### Optional local worker
+
+On Unix with Node 22.13+ run `aai-gateway --daemon work` as a separate supervised process. Configure each trusted MCP client with command `aai-gateway` and arguments `["--attach","work"]`. Use separate profiles for independent task namespaces. A profile shares tasks and approval authority among clients with access to that OS account. It is not a multi-tenant authentication system. App configuration is still shared. A worker uses the environment present at startup.
+
+The owner-only directory `~/.aai-gateway/workers/work/` contains a Unix socket and a SQLite task journal. Output may contain sensitive data. The journal records events and snapshots, coalescing progress at one-second intervals. Completed turns expire after seven days with hourly cleanup. Client disconnect leaves the worker running. A worker crash loses live ACP sessions. On restart, unfinished checkpoints become `failed` with `worker_interrupted`. Inspect partial output and external effects before starting a new session. Commands are never automatically replayed. Use `turn/list` and `turn/result` after reconnect. Default stdio mode has no persistent task journal and stops with its client.
+
+### Imported skills
+
+Import copies the source unchanged. At read time the gateway explains how to resolve each tool on the current host. Directly installed tools use their native schemas. Gateway tools use the app guide and `aai:exec`. A mixed installation can use both routes for different tools. Never duplicate a side effect across routes. Pass `raw: true` to the skill's `read` operation to omit guidance.

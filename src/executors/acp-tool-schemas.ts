@@ -1,37 +1,87 @@
+import { statuses } from '../core/task-events.js';
 import type { ToolSchema } from '../types/capabilities.js';
 
-export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
-  {
-    name: 'session/new',
-    description:
-      'Create a new persistent session with the agent and get its capabilities. Sessions are tied to the working directory; if you switch directories, create a new session.',
+const session = {
+  name: 'session/new',
+  description:
+    'Create a new persistent session with the agent and get its capabilities. Sessions are tied to the working directory; if you switch directories, create a new session.',
+  inputSchema: {
+    type: 'object',
+    required: ['cwd'],
+    properties: {
+      cwd: {
+        type: 'string',
+        description: 'Absolute working directory for the session.',
+      },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    required: ['sessionId', 'promptCapabilities'],
+    properties: {
+      sessionId: {
+        type: 'string',
+        description: 'Persistent session ID for subsequent operations.',
+      },
+      promptCapabilities: {
+        type: 'object',
+        description: 'Declares what content block types this agent accepts in subsequent turns.',
+        additionalProperties: true,
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const taskFields = {
+  taskId: { type: 'string' },
+  status: { type: 'string', enum: statuses },
+  statusMessage: { type: 'string' },
+  phase: { type: 'string' },
+  cursor: { type: 'integer' },
+  sequence: { type: 'integer' },
+  createdAt: { type: 'string' },
+  lastUpdatedAt: { type: 'string' },
+  app: { type: 'string' },
+  done: { type: 'boolean' },
+  pollIntervalMs: { type: 'integer' },
+  ttlMs: { type: 'integer' },
+  truncated: { type: 'boolean' },
+  message: { type: 'string' },
+};
+const waitMs = {
+  type: 'integer',
+  minimum: 0,
+  maximum: 300000,
+  description: 'Maximum wait in milliseconds. Use zero for an immediate check.',
+};
+const turnTools: ToolSchema[] = [
+  ...['status', 'result', 'wait', 'list'].map((method, i) => ({
+    name: 'turn/' + method,
+    description: [
+      'Read current status and pending permissions immediately without consuming output.',
+      'Read the complete output accumulated so far. Safe to repeat.',
+      'Wait for input_required or a terminal status, ignoring progress. Defaults to 30 seconds.',
+      'List this app’s tasks, optionally filtered by sessionId.',
+    ][i],
     inputSchema: {
       type: 'object',
-      required: ['cwd'],
-      properties: {
-        cwd: {
-          type: 'string',
-          description: 'Absolute working directory for the session.',
-        },
-      },
+      ...(method === 'list'
+        ? { properties: { sessionId: { type: 'string' } } }
+        : {
+            anyOf: [{ required: ['taskId'] }, { required: ['turnId'] }],
+            properties: {
+              taskId: { type: 'string' },
+              turnId: { type: 'string' },
+              ...(method === 'wait' ? { timeoutMs: waitMs } : {}),
+            },
+          }),
     },
     outputSchema: {
       type: 'object',
-      required: ['sessionId', 'promptCapabilities'],
-      properties: {
-        sessionId: {
-          type: 'string',
-          description: 'Persistent session ID for subsequent operations.',
-        },
-        promptCapabilities: {
-          type: 'object',
-          description: 'Declares what content block types this agent accepts in subsequent turns.',
-          additionalProperties: true,
-        },
-      },
-      additionalProperties: false,
+      properties: method === 'list' ? { tasks: { type: 'array' } } : taskFields,
     },
-  },
+  })),
   {
     name: 'turn/start',
     description:
@@ -44,6 +94,12 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
           type: 'string',
           description: 'The session ID returned by session/new.',
         },
+        background: { type: 'boolean', description: 'Request an MCP task when supported.' },
+        notification: {
+          type: 'object',
+          description:
+            'Optional {mode: auto | poll | channel | webhook, events: TaskStatus[]}. No URLs.',
+        },
         prompt: {
           type: 'array',
           description:
@@ -53,8 +109,9 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
     },
     outputSchema: {
       type: 'object',
-      required: ['turnId', 'sessionId', 'state'],
+      required: ['turnId', 'taskId', 'status', 'sessionId', 'state'],
       properties: {
+        ...taskFields,
         turnId: {
           type: 'string',
           description: 'Gateway-managed turn ID for polling and cancellation.',
@@ -80,6 +137,8 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       required: ['turnId'],
       properties: {
+        cursor: { type: 'integer', minimum: 0 },
+        timeoutMs: waitMs,
         turnId: {
           type: 'string',
           description: 'The turn ID returned by turn/start.',
@@ -88,8 +147,9 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
     },
     outputSchema: {
       type: 'object',
-      required: ['turnId', 'sessionId', 'done', 'state', 'content'],
+      required: ['turnId', 'taskId', 'status', 'sessionId', 'done', 'state', 'content'],
       properties: {
+        ...taskFields,
         turnId: {
           type: 'string',
           description: 'Gateway-managed turn ID.',
@@ -171,6 +231,7 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
           description: 'Present only when state=failed.',
           required: ['code', 'message'],
           properties: {
+            data: {},
             code: {
               type: 'string',
             },
@@ -262,6 +323,11 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
         turnId: {
           type: 'string',
         },
+        ...taskFields,
+        sessionId: { type: 'string' },
+        state: { type: 'string' },
+        stopReason: {},
+        error: {},
         accepted: {
           type: 'boolean',
           description: 'True when the cancellation was accepted.',
@@ -271,3 +337,50 @@ export const ACP_TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
 ];
+
+export const CODEX_APPROVAL_MODES = {
+  auto: 'agent',
+  parent: 'workspace-write',
+} as const;
+
+export const ACP_TOOL_SCHEMAS: ToolSchema[] = [session, ...turnTools];
+const codexSession: ToolSchema = {
+  ...session,
+  description:
+    session.description +
+    ' Choose approvalPolicy=auto for Codex review or parent for caller review.',
+  inputSchema: {
+    ...session.inputSchema,
+    properties: {
+      ...session.inputSchema.properties,
+      approvalPolicy: {
+        type: 'string',
+        enum: Object.keys(CODEX_APPROVAL_MODES),
+        description:
+          'Omit to keep the adapter default. Both policies retain the workspace sandbox.',
+      },
+    },
+  },
+};
+
+const codexMode: ToolSchema = {
+  name: 'session/set_mode',
+  description:
+    'Change an idle Codex session. Use agent for automatic review, workspace-write for caller review, or read-only to restrict writes.',
+  inputSchema: {
+    type: 'object',
+    required: ['sessionId', 'modeId'],
+    properties: {
+      sessionId: { type: 'string', minLength: 1 },
+      modeId: { type: 'string', enum: [...Object.values(CODEX_APPROVAL_MODES), 'read-only'] },
+    },
+    additionalProperties: false,
+  },
+  outputSchema: { type: 'object' },
+};
+
+const codexTools = [codexSession, codexMode, ...turnTools];
+
+export function acpToolSchemas(appId: string): ToolSchema[] {
+  return appId === 'codex' ? codexTools : ACP_TOOL_SCHEMAS;
+}

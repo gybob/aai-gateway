@@ -102,7 +102,7 @@ openclaw plugins install openclaw-aai-gateway-plugin
 | `removeApp` | Agent App を削除 |
 | `aai:exec` | Agent App 内の特定ツールを実行 |
 
-インポートされた各 Agent App は **`app_<app-id>`** ツールを生成し、呼び出すと完全な操作ガイドとツールリストを返します。
+インポートされた各 Agent App は **`app:<app-id>`** ツールを生成し、呼び出すと完全な操作ガイドとツールリストを返します。
 
 ### プリセット Agent App（ローカルにインストール済みの場合のみ自動検出）
 
@@ -111,6 +111,31 @@ openclaw plugins install openclaw-aai-gateway-plugin
 | `claude` | Claude Code | AI コーディングアシスタント、コード編集・分析・開発 |
 | `codex` | Codex | OpenAI 搭載の AI コーディングアシスタント |
 | `opencode` | OpenCode | AI 開発アシスタント、ファイル編集・コマンド実行 |
+
+---
+
+## バックグラウンドタスクとスキルの呼び出し
+
+バージョン 2 には Node.js 20 以上が必要です。`session/new` でセッションを作成し、次の引数を `aai:exec` に渡します。Codex では `approvalPolicy: "auto"` で自動審査、`"parent"` で呼び出し元の承認を選べます。どちらもワークスペースのサンドボックスを維持します。
+
+```json
+{
+  "app": "codex",
+  "tool": "turn/start",
+  "args": {
+    "sessionId": "<sessionId>",
+    "prompt": [{ "type": "text", "text": "テストを実行して失敗の原因をまとめてください。" }],
+    "background": true,
+    "notification": { "mode": "auto" }
+  }
+}
+```
+
+MCP Tasks 対応クライアントはタスクを自動で追跡します。ほかのクライアントでは返された `taskId` を使い、`turn/wait` で完了や入力を待ち、`turn/poll` で進捗を取得し、`turn/result` で結果を再取得できます。親エージェントが審査する場合は `background: false` に設定し、`input_required` に対して `turn/respondPermission` で応答します。ネイティブタスクではユーザーに直接確認する場合があります。
+
+切断後も実行するには `aai-gateway --daemon work` を別途起動し、MCP クライアントから `aai-gateway --attach work` で接続します（Unix、Node.js 22.13 以上）。同じプロファイルを共有するのは信頼できるクライアントに限ってください。通常の stdio プロセスはクライアントと一緒に終了します。
+
+スキルの原文は保持されます。導入方法に応じて MCP ツールを直接呼ぶか、`app:<id>` を確認して `aai:exec` を使います。重複実行を避けてください。[通知と復旧](docs/architecture.md#async-tasks)
 
 ---
 

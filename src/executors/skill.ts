@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { skillRouting } from '../core/skill-routing.js';
 import { AaiError } from '../errors/errors.js';
 import { isSkillPathConfig } from '../types/aai-json.js';
 import type { AppCapabilities } from '../types/capabilities.js';
@@ -43,12 +44,20 @@ export class SkillExecutor implements Executor {
         {
           name: 'read',
           description: 'Read the skill documentation (SKILL.md)',
-          inputSchema: { type: 'object' as const, properties: {} },
+          inputSchema: {
+            type: 'object' as const,
+            properties: {
+              section: { type: 'string' },
+              raw: {
+                type: 'boolean',
+                description: 'Return unmodified Markdown without runtime routing guidance.',
+              },
+            },
+          },
         },
       ],
     };
   }
-
 
   async execute(
     _appId: string,
@@ -65,7 +74,7 @@ export class SkillExecutor implements Executor {
       }
 
       const data = await this.readSkill(config, args);
-      return { success: true, data };
+      return { success: true, data: args.raw === true ? data : skillRouting + '\n\n' + data };
     } catch (err) {
       return {
         success: false,
@@ -85,7 +94,7 @@ export class SkillExecutor implements Executor {
     const content = await readSkillMarkdown(config);
     return {
       title: 'Skill Details',
-      body: content,
+      body: skillRouting + '\n\n' + content,
     };
   }
 

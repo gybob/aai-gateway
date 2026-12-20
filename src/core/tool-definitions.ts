@@ -12,6 +12,7 @@ import {
   SEARCH_DISCOVER_TOOL_NAME,
   searchDiscoverInputSchema,
 } from './search-guidance.js';
+import { skillRouting } from './skill-routing.js';
 
 export interface GatewayToolDefinition {
   name: string;
@@ -398,6 +399,10 @@ function generateSkillImportGuide(tool: GatewayToolDefinition): string {
     '| Cline | `.clinerules/workflows/<name>.md` |',
     '',
     'Project-level skills support slash-command invocation (`/name`) and are version-controlled with the repo.',
+    '',
+    '## MCP tools referenced by a skill',
+    '',
+    skillRouting,
     '',
     '## How to Import a Global Skill',
     '',

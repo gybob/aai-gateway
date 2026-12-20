@@ -102,7 +102,7 @@ openclaw plugins install openclaw-aai-gateway-plugin
 | `removeApp` | 移除一个 Agent App |
 | `aai:exec` | 执行 Agent App 内的具体工具 |
 
-每个已导入的 Agent App 会生成一个 **`app_<app-id>`** 工具，调用时返回完整的操作指南和工具列表。
+每个已导入的 Agent App 会生成一个 **`app:<app-id>`** 工具，调用时返回完整的操作指南和工具列表。
 
 ### 预置 Agent App（本地已安装才会自动发现）
 
@@ -114,9 +114,34 @@ openclaw plugins install openclaw-aai-gateway-plugin
 
 ---
 
+## 后台任务与技能调用
+
+2.0 需要 Node.js 20 或更高版本。先用 `session/new` 创建会话，再将下面的参数传给 `aai:exec`。Codex 建会话时可选 `approvalPolicy: "auto"` 自动审核或 `"parent"` 上游审核，两种模式都保留工作区沙箱。
+
+```json
+{
+  "app": "codex",
+  "tool": "turn/start",
+  "args": {
+    "sessionId": "<sessionId>",
+    "prompt": [{ "type": "text", "text": "运行测试并汇总失败原因。" }],
+    "background": true,
+    "notification": { "mode": "auto" }
+  }
+}
+```
+
+支持 MCP Tasks 的客户端会在后台跟踪任务。其他客户端会收到 `taskId`，可以用 `turn/wait` 等待完成或审批，`turn/poll` 获取进度，`turn/result` 重复读取结果。由上游模型审核时，请设 `background: false`，收到 `input_required` 后用 `turn/respondPermission` 回复。原生后台任务可能直接向用户弹出审批框。
+
+要在断开后继续执行，请单独运行 `aai-gateway --daemon work`，让 MCP 客户端启动 `aai-gateway --attach work`（Unix，Node.js 22.13+）。只有互相信任的客户端才应共用同一配置。默认 stdio 进程仍随客户端退出。
+
+导入技能时保留原始文件。按本机安装方式直接调用原生 MCP 工具，或查询 `app:<id>` 后通过 `aai:exec` 调用。同一操作只走一条路径。[通知与恢复说明](docs/architecture.md#async-tasks)
+
+---
+
 ## 架构
 
-![架构图](images/architecture.png)
+![架构图](images/architecture.zh-CN.svg)
 
 ---
 

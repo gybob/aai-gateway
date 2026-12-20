@@ -1,13 +1,15 @@
 {
   "name": "aai-gateway",
-  "version": "1.2.1",
+  "version": "2.0.0-dev.0",
   "mcpName": "io.github.gybob/aai-gateway",
   "type": "module",
   "main": "dist/index.js",
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "images/architecture.*.svg",
+    "docs/architecture.md"
   ],
   "bin": {
     "aai-gateway": "dist/cli.js"
@@ -26,7 +28,8 @@
     "test:coverage": "vitest run --coverage --passWithNoTests",
     "test:single": "vitest run --testNamePattern",
     "clean": "rm -rf dist",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test:integration": "npm run build && node --test tests/tasks.mjs"
   },
   "keywords": [
     "aai",
@@ -48,7 +51,7 @@
     "url": "https://github.com/gybob/aai-gateway/issues"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "overrides": {
     "@modelcontextprotocol/sdk": {
@@ -63,10 +66,12 @@
     }
   },
   "dependencies": {
+    "@modelcontextprotocol/ext-tasks": "^0.2.3",
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "@modelcontextprotocol/server": "^2.6.0",
     "pino": "^8.17.0",
     "pino-pretty": "^10.3.0",
-    "zod": "^3.22.0"
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
