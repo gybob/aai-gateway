@@ -23,7 +23,8 @@ require('readline')
                 sessionId,
                 toolCall: { title: 'test command' },
                 options: [
-                  { name: 'Yes', optionId: 'allow_once' },
+                  { name: 'Yes', optionId: 'allow_once', kind: 'allow_once' },
+                  { name: 'For session', optionId: 'allow_for_session', kind: 'allow_always' },
                   { name: 'No', optionId: 'reject_once' },
                 ],
               },

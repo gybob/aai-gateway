@@ -69,6 +69,27 @@ const waitMs = {
 };
 const turnTools: ToolSchema[] = [
   {
+    name: 'turn/watch',
+    description:
+      'Watch a task until input or termination. With MCP Tasks and background=true returns a separate native monitor. Otherwise returns an immediate snapshot with watchMode=poll.',
+    inputSchema: {
+      type: 'object',
+      required: ['taskId'],
+      properties: {
+        taskId: { type: 'string' },
+        background: { type: 'boolean' },
+        until: {
+          type: 'array',
+          items: { type: 'string', enum: ['input_required', 'completed', 'failed', 'cancelled'] },
+          description:
+            'Defaults to input and termination. Terminal states always finish the watch.',
+        },
+      },
+    },
+    outputSchema: { type: 'object' },
+  },
+
+  {
     name: 'turn/takeover',
     description:
       'Claim notifications and approval handling for an active task on this trusted connection. Inspect the returned pending inputs immediately.',
@@ -257,6 +278,10 @@ const turnTools: ToolSchema[] = [
                     label: {
                       type: 'string',
                       description: 'User-facing permission option label.',
+                    },
+                    kind: {
+                      type: 'string',
+                      description: 'ACP permission kind as reported by the adapter.',
                     },
                   },
                   additionalProperties: false,

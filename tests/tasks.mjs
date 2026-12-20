@@ -48,8 +48,8 @@ function fixture(t) {
     AAI_CLAUDE_CHANNEL: '0',
   };
 }
-async function client(t, env, args = []) {
-  const m = new Client({ name: 'offline', version: '1' });
+async function client(t, env, args = [], name = 'offline') {
+  const m = new Client({ name, version: '1' });
   await m.connect(
     new StdioClientTransport({ command: process.execPath, args: [cli, ...args], env })
   );
@@ -261,8 +261,49 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
   ).structuredContent.data;
   assert.equal(parent.reviewRoute, 'parent');
   const pid = parent.taskId;
+  const monitor = await call('turn/watch', { taskId: pid, background: true });
+  assert.equal(monitor.resultType, 'task', JSON.stringify(monitor));
+  assert.notEqual(monitor.taskId, pid);
+  const ackWatch = await req('subscriptions/listen', {
+    notifications: { taskIds: [monitor.taskId] },
+  });
+  assert.deepEqual(ackWatch.params.notifications.taskIds, [monitor.taskId]);
   const prompt = (await call('turn/wait', { taskId: pid })).structuredContent.data;
   assert.equal(prompt.waitReason, 'input_required');
+  const observed = await get(monitor.taskId);
+  assert.equal(observed.status, 'completed');
+  assert.equal(observed.result.structuredContent.observed.status, 'input_required');
+  assert.equal(observed.result.structuredContent.observed.taskId, pid);
+  assert.ok(!observed.inputRequests);
+  assert.ok(
+    notifications.some(
+      (n) =>
+        n.method === 'notifications/tasks' &&
+        n.params.taskId === monitor.taskId &&
+        n.params.status === 'completed'
+    )
+  );
+  const finalWatch = await call('turn/watch', {
+    taskId: pid,
+    background: true,
+    until: ['completed'],
+  });
+  const cancelledWatch = await call('turn/watch', {
+    taskId: pid,
+    background: true,
+    until: ['failed'],
+  });
+  await req('tasks/cancel', { taskId: cancelledWatch.taskId });
+  assert.equal((await get(cancelledWatch.taskId)).status, 'cancelled');
+  assert.equal(
+    (await call('turn/status', { taskId: pid })).structuredContent.data.status,
+    'input_required'
+  );
+  assert.ok(
+    prompt.permissionRequests[0].options.some(
+      (o) => o.id === 'allow_for_session' && o.kind === 'allow_always'
+    )
+  );
   assert.ok(
     notifications.some(
       (n) =>
@@ -281,6 +322,12 @@ test('modern Tasks negotiation, subscription, input, failure, cancellation and c
     (await call('turn/wait', { taskId: pid })).structuredContent.data.waitReason,
     'terminal'
   );
+  assert.equal(
+    (await get(finalWatch.taskId)).result.structuredContent.observed.status,
+    'completed'
+  );
+  const late = await call('turn/watch', { taskId: pid, background: true });
+  assert.equal((await get(late.taskId)).status, 'completed');
   assert.ok(
     notifications.some(
       (n) =>
@@ -443,6 +490,7 @@ test(
     const approved = records.find((e) => e.decision === 'allow_once');
     assert.ok(approved.durationMs >= 0);
     assert.equal(approved.reviewer, 'parent');
+    assert.equal(approved.optionKind, 'allow_once');
     assert.notEqual(approved.connectionId, records[0].connectionId);
     assert.equal(approved.connectionId, records.find((e) => e.event === 'takeover').connectionId);
     const long = await a.start('long');
@@ -473,6 +521,87 @@ test(
       assert.ok(existsSync(startup.file));
       service('uninstall');
       assert.ok(!existsSync(startup.file));
+    }
+  }
+);
+
+test(
+  'isolated clients survive sibling SIGKILL and reconnect without replay',
+  {
+    skip:
+      process.platform === 'win32' ||
+      parseInt(process.versions.node) < 22 ||
+      /^22\.([0-9]|1[012])\./.test(process.versions.node),
+    timeout: 30000,
+  },
+  async (t) => {
+    const env = fixture(t);
+    const service = (...args) => {
+      const out = spawnSync(process.execPath, [cli, 'service', ...args], {
+        env,
+        encoding: 'utf8',
+        timeout: 6000,
+      });
+      assert.equal(out.status, 0, out.stderr);
+      return JSON.parse(out.stdout);
+    };
+    const list = () => service('list');
+    const clients = [];
+    try {
+      for (const name of ['Alpha', 'Beta', 'Alpha'])
+        clients.push(await client(t, env, ['--connect'], name));
+      const [a, b, another] = clients;
+      const failed = await a.start('partial');
+      const sibling = await b.start('ask', { reviewRoute: 'parent' });
+      assert.equal(
+        (await b.call('turn/watch', { taskId: sibling.taskId, background: true })).watchMode,
+        'poll'
+      );
+      const input = await b.call('turn/wait', { taskId: sibling.taskId });
+      assert.equal(
+        (await another.call('turn/status', { taskId: failed.taskId })).status,
+        'working'
+      );
+      assert.equal(
+        (await b.raw('turn/status', { taskId: failed.taskId })).structuredContent.success,
+        false
+      );
+      const workers = list();
+      assert.equal(workers.length, 2);
+      const alpha = workers.find((w) => w.clients.some((c) => c.client === 'Alpha'));
+      const beta = workers.find((w) => w.clients.some((c) => c.client === 'Beta'));
+      assert.notEqual(alpha.pid, beta.pid);
+      assert.equal(alpha.connections, 2);
+      assert.equal(alpha.activeTasks[0].taskId, failed.taskId);
+      assert.equal(beta.activeTasks[0].taskId, sibling.taskId);
+      const pending = a.call('turn/wait', { taskId: failed.taskId, timeoutMs: 15000 });
+      const check = assert.rejects(pending, /Worker disconnected/);
+      await sleep(120);
+      process.kill(alpha.pid, 'SIGKILL');
+      await check;
+      await b.call('turn/respondPermission', {
+        taskId: sibling.taskId,
+        permissionId: input.permissionRequests[0].permissionId,
+        decision: { type: 'select', optionId: 'reject_once' },
+      });
+      assert.equal((await b.call('turn/wait', { taskId: sibling.taskId })).status, 'completed');
+      const interrupted = await a.call('turn/result', { taskId: failed.taskId });
+      assert.equal(interrupted.error.code, 'worker_interrupted');
+      assert.equal((await another.call('turn/list', {})).tasks.length, 1);
+      const next = await a.start();
+      assert.equal((await a.call('turn/wait', { taskId: next.taskId })).status, 'completed');
+      const after = list();
+      assert.equal(after.find((w) => w.profile === beta.profile).pid, beta.pid);
+      assert.notEqual(after.find((w) => w.profile === alpha.profile).pid, alpha.pid);
+      assert.deepEqual(after.find((w) => w.profile === alpha.profile).interruptedTasks, [
+        failed.taskId,
+      ]);
+    } finally {
+      for (const c of clients) await c.m.close();
+      for (const w of list()) {
+        if (w.active === 0 && w.connections === 0) service('stop', w.profile);
+        else if (w.pid) process.kill(w.pid, 'SIGTERM');
+      }
     }
   }
 );

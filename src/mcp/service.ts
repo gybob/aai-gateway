@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { realpathSync, existsSync } from 'node:fs';
-import { lstat, mkdir, unlink, writeFile, readFile } from 'node:fs/promises';
+import { lstat, mkdir, unlink, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createConnection, createServer, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -20,6 +20,7 @@ type State = {
   connections?: number;
   active?: number;
   tasks?: number;
+  interruptedTasks?: string[];
   error?: string;
 };
 export async function workerDir(profile: string): Promise<string> {
@@ -221,6 +222,22 @@ export async function manage(args: string[]): Promise<void> {
     : args;
   if ((cmd === 'install' || cmd === 'uninstall') && flags.some((f) => f !== '--dry-run'))
     throw Error('Unknown startup option');
+  if (cmd === 'list') {
+    const root = join(homedir(), '.aai-gateway', 'workers');
+    const workers: State[] = [];
+    if (existsSync(root))
+      for (const entry of await readdir(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !existsSync(join(root, entry.name, 'ctl'))) continue;
+        try {
+          const state = await request(await workerDir(entry.name), entry.name);
+          if (state.running) workers.push(state);
+        } catch {
+          workers.push({ profile: entry.name, running: false, error: 'unavailable' });
+        }
+      }
+    printLine(JSON.stringify(workers));
+    return;
+  }
   const dir = await workerDir(profile);
   if (cmd === 'install' || cmd === 'uninstall')
     return login(profile, cmd, flags.includes('--dry-run'));
@@ -244,7 +261,7 @@ export async function manage(args: string[]): Promise<void> {
       printLine(JSON.stringify(row));
     return;
   }
-  if (!['start', 'stop', 'status', 'restart', 'upgrade', 'connect'].includes(cmd) || flags.length)
+  if (!['start', 'stop', 'status', 'restart', 'upgrade'].includes(cmd) || flags.length)
     throw Error('Invalid service command or arguments');
   let state = await request(dir, profile);
   if (!state.running && ['status', 'stop'].includes(cmd) && existsSync(join(dir, 'ipc'))) {
@@ -271,17 +288,6 @@ export async function manage(args: string[]): Promise<void> {
     }
   }
   if (!['status', 'stop'].includes(cmd)) state = await ensure(dir, profile);
-  if (cmd === 'connect') {
-    if (state.version !== version)
-      process.stderr.write(
-        'Worker ' +
-          state.version +
-          ' differs from CLI ' +
-          version +
-          '. Use service upgrade when idle.\n'
-      );
-    return;
-  }
   printLine(
     JSON.stringify({
       ...state,
@@ -289,4 +295,20 @@ export async function manage(args: string[]): Promise<void> {
       versionMismatch: state.running && version !== state.version,
     })
   );
+}
+
+export async function connectWorker(
+  profile: string
+): Promise<{ dir: string; interruptedTasks: string[] }> {
+  const dir = await workerDir(profile);
+  const state = await ensure(dir, profile);
+  if (state.version !== version)
+    process.stderr.write(
+      'Worker ' +
+        state.version +
+        ' differs from CLI ' +
+        version +
+        '. Use service upgrade when idle.\n'
+    );
+  return { dir, interruptedTasks: state.interruptedTasks ?? [] };
 }

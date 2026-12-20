@@ -51,6 +51,7 @@ interface GatewayTurnError {
 }
 
 interface GatewayPermissionOption {
+  kind?: string;
   id: string;
   label: string;
 }
@@ -281,6 +282,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         [
           'turn/poll',
           'turn/status',
+          'turn/watch',
           'turn/takeover',
           'turn/result',
           'turn/wait',
@@ -291,6 +293,16 @@ export class AcpExecutor implements TaskCapableExecutor {
         const id = requireTurnId(args);
         const task = this.snapshot(id, operation === 'turn/result');
         if (!task || task.app !== appId) throw new Error('Unknown task for this app');
+        if (operation === 'turn/watch') {
+          const until = args.until ?? ['input_required', 'completed', 'failed', 'cancelled'];
+          if (
+            !Array.isArray(until) ||
+            !until.length ||
+            until.some((s) => !['input_required', 'completed', 'failed', 'cancelled'].includes(s))
+          )
+            throw Error('Invalid watch statuses');
+          return { success: true, data: { ...task, watchMode: 'poll' } };
+        }
         if (operation === 'turn/takeover') {
           const t = this.getPromptTurn(id);
           const owner = actor.getStore();
@@ -925,10 +937,29 @@ export class AcpExecutor implements TaskCapableExecutor {
   notificationOwner(id: string): string | undefined {
     return this.promptTurns.get(id)?.owner?.connectionId;
   }
-  counts(): { tasks: number; active: number } {
+  counts(): {
+    tasks: number;
+    active: number;
+    interruptedTasks: string[];
+    activeTasks: Record<string, unknown>[];
+  } {
+    const activeTasks = [...this.promptTurns.values()]
+      .filter((t) => !terminal(t.status))
+      .map((t) => ({
+        taskId: t.turnId,
+        app: t.appId,
+        status: t.status,
+        sessionId: t.sessionId,
+        connectionId: t.owner?.connectionId,
+        client: t.owner?.client,
+      }));
     return {
       tasks: this.promptTurns.size + this.recovered.size,
-      active: [...this.promptTurns.values()].filter((t) => !terminal(t.status)).length,
+      interruptedTasks: [...this.recovered.values()]
+        .filter((t) => (t.error as GatewayTurnError | undefined)?.code === 'worker_interrupted')
+        .map((t) => String(t.taskId)),
+      active: activeTasks.length,
+      activeTasks,
     };
   }
 
@@ -1827,6 +1858,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       taskId: turn.turnId,
       sessionId: turn.sessionId,
       permissionId: pending.permissionId,
+      optionKind: pending.options.find((o) => o.id === decision)?.kind,
       policy: turn.policy,
       reviewer,
       decision: /^[a-zA-Z0-9_.:-]{1,80}$/.test(decision) ? decision : '[redacted]',
@@ -2500,7 +2532,16 @@ function normalizePermissionOptions(value: unknown): GatewayPermissionOption[] {
       return [];
     }
 
-    return [{ id, label }];
+    const kind = String(option.kind);
+    return [
+      {
+        id,
+        label,
+        ...(['allow_once', 'allow_always', 'reject_once', 'reject_always'].includes(kind)
+          ? { kind }
+          : {}),
+      },
+    ];
   });
 }
 

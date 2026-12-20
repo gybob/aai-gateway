@@ -65,10 +65,10 @@ export async function daemon(profile: string, attach: boolean): Promise<void> {
   lock.close();
   const closeJournal = startJournal(new DatabaseSync(join(dir, 'tasks.sqlite')), getAcpExecutor());
   await service.initialize();
-  const clients = new Set<Socket>();
+  const clients = new Map<Socket, TaskTransport>();
   const accept = (socket: import('node:net').Socket): void => {
-    clients.add(socket);
     const transport = new TaskTransport(socket, socket);
+    clients.set(socket, transport);
     socket.once('close', () => {
       clients.delete(socket);
       void transport.close();
@@ -85,7 +85,14 @@ export async function daemon(profile: string, attach: boolean): Promise<void> {
   const control = await controlServer(
     dir,
     profile,
-    () => ({ connections: clients.size, ...getAcpExecutor().counts() }),
+    () => ({
+      connections: clients.size,
+      clients: [...clients.values()].map((t) => ({
+        connectionId: t.connectionId,
+        client: t.client,
+      })),
+      ...getAcpExecutor().counts(),
+    }),
     () => {
       server.close();
       return (): void => void service.shutdown('service stop');

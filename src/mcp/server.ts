@@ -127,7 +127,7 @@ export class AaiGatewayServer {
           | undefined) ?? server.getClientVersion()
       );
     if (modern)
-      installTasks(server, async (app, tool, args, env) => {
+      installTasks(server, transport, async (app, tool, args, env) => {
         const caller = callerFor(env);
         const response = await actor.run({ connectionId, client: caller.id, via: 'form' }, () =>
           this.gateway.handleExec('task', app, tool, args, caller)
