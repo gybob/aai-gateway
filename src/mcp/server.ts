@@ -222,7 +222,7 @@ export class AaiGatewayServer {
                 hasTaskClientCapabilityV2({ _meta: ctx.mcpReq.envelope })
             );
         }
-        if (TOOLS_CHANGING_OPERATIONS.has(payload.tool) && !result.isError) {
+        if (TOOLS_CHANGING_OPERATIONS.has(payload.tool) && !result.isError && !result.guide) {
           await this.gateway.bumpGeneration();
           await this.notifyToolsListChanged();
         }
@@ -274,8 +274,10 @@ export class AaiGatewayServer {
             break;
           case 'updateAppConfig':
             result = await this.gateway.handleUpdateAppConfig(toolArgs);
-            await this.gateway.bumpGeneration();
-            await this.notifyToolsListChanged();
+            if (!result.guide) {
+              await this.gateway.bumpGeneration();
+              await this.notifyToolsListChanged();
+            }
             break;
           default:
             throw new AaiError('UNKNOWN_TOOL', `Unknown tool: ${name}`);

@@ -285,10 +285,7 @@ export class AcpExecutor implements TaskCapableExecutor {
         throw new AaiError('INVALID_PARAMS', 'approvalPolicy is only supported for Codex sessions');
       }
       if (operation === 'session/list')
-        return {
-          success: true,
-          data: { sessions: this.sessions.list(appId).map((r) => this.sessionStatus(r)) },
-        };
+        return { success: true, data: await this.listSessions(appId, config) };
       if (['session/status', 'session/forget', 'session/resume'].includes(operation)) {
         const id = requireSessionId(args);
         const record = this.sessions.get(id);
@@ -404,8 +401,19 @@ export class AcpExecutor implements TaskCapableExecutor {
         const id = requireSessionId(args);
         if (!this.sessionOwners.has(id)) {
           const record = this.sessions.get(id);
-          if (!record || record.app !== appId) throw this.sessionMissing();
-          await this.restoreSession(record, config, false);
+          // An unregistered ID may be a conversation the adapter already stores, such as
+          // one started outside the gateway. Only turn/start adopts it; set_mode needs a
+          // registration so that it cannot change a foreign session by its ID alone.
+          if (record && record.app !== appId) throw this.sessionMissing();
+          if (!record && operation !== 'turn/start') throw this.sessionMissing();
+          await this.restoreSession(
+            record ?? (await this.externalSession(appId, id, config)),
+            config,
+            false,
+            !record
+          );
+          // Another app may have registered this ID while the adapter was being asked.
+          if (this.sessionOwners.get(id) !== appId) throw this.sessionMissing();
         }
       } else if (operation !== 'turn/resume') {
         await this.ensureInitialized(appId, config);
@@ -650,10 +658,12 @@ export class AcpExecutor implements TaskCapableExecutor {
     };
   }
 
-  private sessionMissing(): AaiError {
+  private sessionMissing(external = false): AaiError {
     return new AaiError(
       'NOT_FOUND',
-      'Session not found or unavailable on this worker. Call session/new and use the new sessionId. No task was created.',
+      external
+        ? 'The adapter has no session with this sessionId. Check session/list and use an existing sessionId, or call session/new. No task was created.'
+        : 'Session not found or unavailable on this worker. Call session/new and use the new sessionId. No task was created.',
       { code: 'session_not_found' }
     );
   }
@@ -675,10 +685,15 @@ export class AcpExecutor implements TaskCapableExecutor {
   private async restoreSession(
     r: SessionRecord,
     config: AcpAgentConfig & AcpExecutorConfig,
-    explicit: boolean
+    explicit: boolean,
+    external = false
   ): Promise<void> {
     const id = r.sessionId;
     if (this.sessionOwners.get(id) === r.app) return;
+    // The registry is shared across apps: another app may have registered this ID while the
+    // adapter was being asked whether it stores the session.
+    const registered = this.sessions.get(id);
+    if (registered && registered.app !== r.app) throw this.sessionMissing();
     const pending = this.restoring.get(id);
     if (pending) return pending;
     if (
@@ -686,7 +701,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       (!explicit && (r.recovery === 'unsupported' || r.missing))
     )
       throw this.sessionMissing();
-    const opening = this.openStoredSession(r, config);
+    const opening = this.openStoredSession(r, config, external);
     this.restoring.set(id, opening);
     try {
       await opening;
@@ -695,9 +710,116 @@ export class AcpExecutor implements TaskCapableExecutor {
     }
   }
 
+  // Conversations the adapter stores itself, e.g. started from the Codex CLI or desktop app.
+  // The adapter is the source of truth for their working directory.
+  private async adapterSessions(
+    appId: string,
+    config: AcpAgentConfig & AcpExecutorConfig
+  ): Promise<Array<{ sessionId: string; cwd: string; title?: string }>> {
+    const init = (await this.ensureInitialized(appId, config)) as {
+      agentCapabilities?: { sessionCapabilities?: { list?: unknown } };
+    } | null;
+    if (!init?.agentCapabilities?.sessionCapabilities?.list) return [];
+    // session/list is cursor-paginated; follow every page so older conversations stay continuable.
+    const out: Array<{ sessionId: string; cwd: string; title?: string }> = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const listed = (await this.sendRequest(
+        appId,
+        'session/list',
+        cursor ? { cursor } : {},
+        ACP_SESSION_TIMEOUT_MS
+      )) as {
+        sessions?: Array<{ sessionId?: unknown; cwd?: unknown; title?: unknown }>;
+        nextCursor?: unknown;
+      } | null;
+      for (const s of listed?.sessions ?? []) {
+        if (
+          typeof s.sessionId === 'string' &&
+          s.sessionId &&
+          typeof s.cwd === 'string' &&
+          s.cwd &&
+          !seen.has(s.sessionId)
+        ) {
+          seen.add(s.sessionId);
+          out.push({
+            sessionId: s.sessionId,
+            cwd: s.cwd,
+            title: typeof s.title === 'string' ? s.title : undefined,
+          });
+        }
+      }
+      cursor = typeof listed?.nextCursor === 'string' && listed.nextCursor ? listed.nextCursor : undefined;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
+  private async listSessions(
+    appId: string,
+    config: AcpAgentConfig & AcpExecutorConfig
+  ): Promise<{ sessions: Record<string, unknown>[] }> {
+    const registered = this.sessions.list(appId).map((r) => this.sessionStatus(r));
+    let external: Array<{ sessionId: string; cwd: string; title?: string }> = [];
+    try {
+      const known = new Set(registered.map((r) => r.sessionId));
+      external = (await this.adapterSessions(appId, config)).filter((s) => !known.has(s.sessionId));
+    } catch (err) {
+      logger.debug({ appId, err }, 'ACP session/list unavailable');
+    }
+    return {
+      sessions: [
+        ...registered,
+        ...external.map((s) => ({
+          ...s,
+          status: 'external',
+          note: 'Stored by the agent itself. Pass this sessionId to turn/start to continue it.',
+        })),
+      ],
+    };
+  }
+
+  // A session ID the caller already holds but this worker has not registered. The adapter
+  // is the source of truth: only an ID it lists may be adopted, which rules out IDs the
+  // caller merely guessed and that happen to be resumable.
+  private async externalSession(
+    appId: string,
+    sessionId: string,
+    config: AcpAgentConfig & AcpExecutorConfig
+  ): Promise<SessionRecord> {
+    // Do not start (or restart) an adapter just to validate an unknown ID; session/list does
+    // that and returns the IDs the adapter actually stores.
+    if (!this.states.get(appId)?.initialized) throw this.sessionMissing();
+    const stored = (await this.adapterSessions(appId, config)).find((s) => s.sessionId === sessionId);
+    if (!stored) throw this.sessionMissing(true);
+    const now = new Date().toISOString();
+    return {
+      app: appId,
+      sessionId,
+      cwd: stored.cwd,
+      createdAt: now,
+      lastUsedAt: now,
+      recovery: 'resume',
+    };
+  }
+
+  // Adapters answer a stored session that does not exist with ACP -32002 (Resource not found).
+  // `rpcCode` is set when the adapter error reaches us directly; `downstream.code` when the
+  // error was already wrapped by openStoredSession.
+  private adapterSessionMissing(err: unknown): boolean {
+    const data = err instanceof AaiError ? err.data : undefined;
+    if ((data as { code?: string })?.code === 'session_not_found') return true;
+    const direct = (data as { rpcCode?: unknown })?.rpcCode;
+    if (direct === -32002) return true;
+    const downstream = (data as { downstream?: { code?: unknown } })?.downstream;
+    return downstream?.code === -32002;
+  }
+
   private async openStoredSession(
     r: SessionRecord,
-    config: AcpAgentConfig & AcpExecutorConfig
+    config: AcpAgentConfig & AcpExecutorConfig,
+    external = false
   ): Promise<void> {
     const { app, sessionId, cwd, modeId } = r;
     const log = { ...actor.getStore(), app, sessionId };
@@ -714,6 +836,7 @@ export class AcpExecutor implements TaskCapableExecutor {
       )) as { sessionId?: string; modes?: { currentModeId?: string } } | null;
       if (opened?.sessionId !== undefined && opened.sessionId !== sessionId)
         throw Error('Adapter returned a different session');
+      if (external) audit('tasks', { ...log, event: 'session_adopted', method });
       if (modeId && (app === 'codex' || opened?.modes?.currentModeId !== modeId))
         await this.sendRequest(
           app,
@@ -733,14 +856,22 @@ export class AcpExecutor implements TaskCapableExecutor {
     } catch (err) {
       const data = err instanceof AaiError ? err.data : undefined;
       const code = (data as { code?: string })?.code;
-      const missing = code === 'session_not_found' || code === 'thread_not_found';
-      if (missing) this.sessions.save({ ...r, missing: true });
+      const missing =
+        code === 'session_not_found' ||
+        code === 'thread_not_found' ||
+        this.adapterSessionMissing(err);
+      // An external ID that the adapter does not know stays unregistered.
+      if (missing && !external) this.sessions.save({ ...r, missing: true });
       audit('tasks', { ...log, event: 'session_restore_failed', missing });
       throw new AaiError(
         'EXECUTION_ERROR',
         'Session recovery failed. No task was created. ' +
           (err instanceof Error ? err.message : String(err)),
-        { code: missing ? 'session_not_found' : 'session_restore_failed', downstream: data }
+        {
+          code: missing ? 'session_not_found' : 'session_restore_failed',
+          ...(external ? { external: true } : {}),
+          downstream: data,
+        }
       );
     }
   }
@@ -1527,8 +1658,17 @@ export class AcpExecutor implements TaskCapableExecutor {
       this.pendingRequests.delete(String(message.id));
 
       if (message.error) {
+        // Keep the JSON-RPC code under its own key: adapters signal "unknown session"
+        // with -32002 and put free-form details in `data`, which may already have a `code`.
+        const downstream =
+          message.error.data !== undefined && typeof message.error.data === 'object'
+            ? (message.error.data as Record<string, unknown>)
+            : {};
         pending.reject(
-          new AaiError('INTERNAL_ERROR', message.error.message, message.error.data as object)
+          new AaiError('INTERNAL_ERROR', message.error.message, {
+            ...downstream,
+            rpcCode: message.error.code,
+          })
         );
       } else {
         pending.resolve(message.result);

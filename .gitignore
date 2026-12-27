@@ -47,3 +47,6 @@ temp/
 # Misc generated files
 articles/
 server.json
+
+# MyAgent local runtime
+.myagent-local/

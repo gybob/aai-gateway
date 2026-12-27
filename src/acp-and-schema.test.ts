@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Gateway } from './core/gateway.js';
 import { importMcpServer } from './core/importer.js';
-import { buildGatewayToolDefinitions } from './core/tool-definitions.js';
+import { buildGatewayToolDefinitions, generateGatewayToolGuide } from './core/tool-definitions.js';
 import { appId, descriptor } from './discovery/descriptors/codex-agent.js';
 import { AaiError } from './errors/errors.js';
 import { AcpExecutor } from './executors/acp.js';
@@ -30,7 +30,7 @@ describe('ACP guide metadata', () => {
     expect(guide).not.toContain('No description provided.');
     expect(guide).toContain('### session/new');
     expect(guide).toContain('### session/set_mode');
-    expect(guide).toContain('"approvalPolicy": "auto"');
+    expect(guide).toContain('approvalPolicy: auto');
     expect(guide).toContain('waiting_permission');
     expect(guide).toContain('allow_once');
     expect(guide).toContain('### turn/start');
@@ -40,9 +40,11 @@ describe('ACP guide metadata', () => {
     expect(guide).not.toContain('"inputSchema"');
     expect(guide).not.toContain('## Schema Lookup');
     expect(guide).not.toContain('## Examples');
-    expect(guide).toContain('args：');
-    expect(guide).toContain('"tool": "session/new"');
-    expect(guide).toContain('"tool": "turn/start"');
+    expect(guide).not.toContain('args：');
+    // Examples are compact single-line JSON, one per tool, with no pretty-printing.
+    expect(guide).toMatch(/\{"app":"codex","tool":"session\/new"[^\n]*\}`/);
+    expect(guide).toMatch(/\{"app":"codex","tool":"turn\/start"[^\n]*\}`/);
+    expect(guide).not.toMatch(/\{\n\s+"app"/);
     expect(guide).not.toContain('Protocol:');
   });
 
@@ -110,21 +112,15 @@ describe('Gateway guide formatting', () => {
     const result = gateway.handleGatewayToolGuide('mcp:import');
     const guide = result.text;
 
-    expect(guide).toContain(
-      'To perform the actual import, you must call the `aai:exec` tool (another tool in this same MCP server).'
-    );
-    expect(guide).toContain(
-      'The `aai:exec` tool accepts three parameters: `app`, `tool`, and `args`.'
-    );
-    expect(guide).toContain('leave `app` empty, set `tool` to `"mcp:import"`');
-    expect(guide).toContain('Phase 1 — inspect:');
-    expect(guide).toContain('"tool": "aai:exec"');
+    expect(guide).toContain('Call `aai:exec` with `tool: "mcp:import"`');
+    expect(guide).toContain('Phase 1 — inspect');
+    expect(guide).toContain('"tool":"aai:exec"');
     expect(guide).not.toContain('## Schema');
-    expect(guide).toContain('## Parameters');
-    expect(guide).toContain('## Environment variables & API keys');
-    expect(guide).toContain('${VAR_NAME} placeholders');
-    expect(guide).toContain('Open the env file for the user');
-    expect(guide).toContain('Never ask the user to send API keys, tokens, or secrets in chat.');
+    expect(guide).toContain('| Parameter | Type | Required | Description |');
+    expect(guide).toContain('## API keys');
+    expect(guide).toContain('${VAR_NAME}');
+    expect(guide).toContain('Never ask the user to send API keys or tokens in chat');
+    expect(guide).toContain('open that file with `open ');
   });
 
   it('renders skill:import with the same exec guidance format', async () => {
@@ -132,15 +128,10 @@ describe('Gateway guide formatting', () => {
     const result = gateway.handleGatewayToolGuide('skill:import');
     const guide = result.text;
 
-    expect(guide).toContain(
-      'To perform the actual import, you must call the `aai:exec` tool (another tool in this same MCP server).'
-    );
-    expect(guide).toContain(
-      'The `aai:exec` tool accepts three parameters: `app`, `tool`, and `args`.'
-    );
-    expect(guide).toContain('leave `app` empty, set `tool` to `"skill:import"`');
-    expect(guide).toContain('## Examples');
-    expect(guide).toContain('"tool": "aai:exec"');
+    expect(guide).toContain('To perform the actual import, you must call the `aai:exec` tool');
+    expect(guide).toContain('## Example');
+    expect(guide).not.toContain('## Examples');
+    expect(guide).toContain('"tool":"aai:exec"');
     expect(guide).not.toContain('## Schema');
   });
 });
@@ -420,6 +411,155 @@ describe('Codex session approvals', () => {
     finish();
     expect((await pending).success).toBe(true);
     expect((await change()).success).toBe(true);
+  });
+
+  it('lists and continues sessions the adapter stores itself', async () => {
+    const { executor, run } = setup();
+    // The adapter is already initialized and reports the conversations it owns.
+    executor['states'].set('codex', { initialized: true } as never);
+    executor['ensureInitialized'] = vi.fn().mockResolvedValue({
+      agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } },
+    });
+    const send = vi.fn(async (_app: string, method: string) =>
+      method === 'session/list'
+        ? { sessions: [{ sessionId: 'ext-1', cwd: '/work/project', title: 'Fix bug' }] }
+        : {}
+    );
+    Object.assign(executor, { sendRequest: send });
+
+    const listed = await run('session/list', {});
+    expect(listed).toMatchObject({
+      success: true,
+      data: {
+        sessions: expect.arrayContaining([
+          expect.objectContaining({
+            sessionId: 'ext-1',
+            cwd: '/work/project',
+            title: 'Fix bug',
+            status: 'external',
+          }),
+        ]),
+      },
+    });
+
+    expect(
+      await run('turn/start', { sessionId: 'ext-1', prompt: [{ type: 'text', text: 'hi' }] })
+    ).toMatchObject({ success: true });
+    expect(send.mock.calls.map((c) => c[1])).toEqual([
+      'session/list',
+      'session/list',
+      'session/resume',
+      'session/prompt',
+    ]);
+    expect(send.mock.calls[2][2]).toMatchObject({ sessionId: 'ext-1', cwd: '/work/project' });
+    expect(executor.sessions.get('ext-1')).toMatchObject({
+      app: 'codex',
+      cwd: '/work/project',
+      recovery: 'resume',
+    });
+  });
+
+  it('does not start an adapter for an unregistered sessionId', async () => {
+    const { executor, send, run } = setup();
+    const result = await run('turn/start', {
+      sessionId: 'unknown',
+      prompt: [{ type: 'text', text: 'hi' }],
+    });
+    expect(result).toMatchObject({ success: false, code: 'session_not_found' });
+    expect(executor['ensureInitialized']).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('follows every page of the adapter session list', async () => {
+    const { executor, run } = setup();
+    executor['states'].set('codex', { initialized: true } as never);
+    executor['ensureInitialized'] = vi.fn().mockResolvedValue({
+      agentCapabilities: { sessionCapabilities: { list: {} } },
+    });
+    const send = vi.fn(async (_app: string, method: string, params?: { cursor?: string }) => {
+      if (method !== 'session/list') return {};
+      return params?.cursor
+        ? { sessions: [{ sessionId: 'ext-2', cwd: '/b' }] }
+        : { sessions: [{ sessionId: 'ext-1', cwd: '/a' }], nextCursor: 'page-2' };
+    });
+    Object.assign(executor, { sendRequest: send });
+
+    const listed = await run('session/list', {});
+    const ids = listed.data.sessions.map((s: { sessionId: string }) => s.sessionId);
+    expect(ids).toEqual(['ext-1', 'ext-2']);
+    expect(send.mock.calls.map((c) => c[2])).toEqual([{}, { cursor: 'page-2' }]);
+  });
+
+  it('refuses an external id the adapter does not list, even with a cwd', async () => {
+    const { executor, run } = setup();
+    executor['states'].set('codex', { initialized: true } as never);
+    executor['ensureInitialized'] = vi.fn().mockResolvedValue({
+      agentCapabilities: { sessionCapabilities: { list: {} } },
+    });
+    const send = vi.fn().mockResolvedValue({ sessions: [] });
+    Object.assign(executor, { sendRequest: send });
+
+    const result = await run('turn/start', {
+      sessionId: 'ext-x',
+      cwd: '/work/project',
+      prompt: [{ type: 'text', text: 'hi' }],
+    });
+    expect(result).toMatchObject({ success: false, code: 'session_not_found' });
+    expect(send.mock.calls.map((c) => c[1])).toEqual(['session/list']);
+    expect(executor.sessions.get('ext-x')).toBeUndefined();
+  });
+
+  it('does not let app A claim a session id that app B registered meanwhile', async () => {
+    const { executor, run } = setup();
+    executor['states'].set('codex', { initialized: true } as never);
+    executor['ensureInitialized'] = vi.fn().mockResolvedValue({
+      agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } },
+    });
+    const send = vi.fn(async (_app: string, method: string) => {
+      if (method !== 'session/list') return {};
+      // App B registers the same ID while app A is waiting for the adapter.
+      executor.sessions.save({
+        app: 'claude',
+        sessionId: 'ext-1',
+        cwd: '/b',
+        createdAt: new Date().toISOString(),
+        recovery: 'resume',
+      });
+      return { sessions: [{ sessionId: 'ext-1', cwd: '/a' }] };
+    });
+    Object.assign(executor, { sendRequest: send });
+
+    const result = await run('turn/start', {
+      sessionId: 'ext-1',
+      prompt: [{ type: 'text', text: 'hi' }],
+    });
+    expect(result).toMatchObject({ success: false, code: 'session_not_found' });
+    expect(send.mock.calls.map((c) => c[1])).toEqual(['session/list']);
+    expect(executor.sessions.get('ext-1')).toMatchObject({ app: 'claude' });
+  });
+
+  it('treats an adapter -32002 on resume as a missing session', async () => {
+    const { executor, run } = setup();
+    executor['states'].set('codex', { initialized: true } as never);
+    executor['ensureInitialized'] = vi.fn().mockResolvedValue({
+      agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } },
+    });
+    const send = vi.fn(async (_app: string, method: string) => {
+      if (method === 'session/list') return { sessions: [{ sessionId: 'ext-1', cwd: '/a' }] };
+      // Shape produced by dispatchMessage for a JSON-RPC error envelope.
+      throw new AaiError('INTERNAL_ERROR', 'Session not found: ext-1', {
+        rpcCode: -32002,
+        detail: 'no such session',
+      });
+    });
+    Object.assign(executor, { sendRequest: send });
+
+    const result = await run('turn/start', {
+      sessionId: 'ext-1',
+      prompt: [{ type: 'text', text: 'hi' }],
+    });
+    expect(result).toMatchObject({ success: false, code: 'session_not_found' });
+    expect(executor.sessions.get('ext-1')).toBeUndefined();
   });
 });
 
@@ -961,6 +1101,32 @@ describe('Gateway progressive disclosure schemas', () => {
     const searchTool = tools.find((entry) => entry.name === 'search:discover');
     expect(searchTool).toBeDefined();
     expect(searchTool?.listInputSchema).toBeDefined();
+
+    // Low-frequency admin tools also keep their full schema out of tools/list...
+    for (const name of ['getAppConfig', 'updateAppConfig']) {
+      const tool = tools.find((entry) => entry.name === name);
+      expect(tool?.listInputSchema).toMatchObject({
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      });
+    }
+  });
+
+  it('documents every parameter in the guide of guide-only admin tools', () => {
+    const tools = buildGatewayToolDefinitions();
+    const getConfig = generateGatewayToolGuide(tools.find((t) => t.name === 'getAppConfig')!);
+    expect(getConfig).toContain('Call `aai:exec` with `tool: "getAppConfig"`');
+    expect(getConfig).toContain('| `app` | string | yes |');
+    expect(getConfig).toContain('| `format` |');
+
+    const update = generateGatewayToolGuide(tools.find((t) => t.name === 'updateAppConfig')!);
+    expect(update).toContain('Replaces the existing env');
+    expect(update).toContain('Replaces the existing headers');
+    expect(update).toContain('${VAR_NAME}');
+    for (const p of ['app', 'command', 'args', 'env', 'cwd', 'url', 'headers', 'transport', 'timeout']) {
+      expect(update).toContain(`| \`${p}\` |`);
+    }
   });
 
   it('exposes enable/disable built-ins and removes remote discover', () => {

@@ -212,7 +212,8 @@ export function buildGatewayToolDefinitions(): GatewayToolDefinition[] {
     {
       name: 'getAppConfig',
       description:
-        'Get the full configuration of an imported app plus ready-to-share install snippets. Use this when: (1) the user wants to inspect or check an app\'s config, or (2) the user wants to share an app\'s install instructions with someone else (e.g. via chat or email). Secrets are masked as ${VAR_NAME} and required env vars are listed. Works for both MCP and skill apps. If you do not know the app id, call listAllAaiApps first.',
+        'Show an imported app\'s configuration and install snippets (secrets masked). Call with no args for the parameter guide.',
+      listInputSchema: buildGuideOnlyInputSchema(),
       inputSchema: {
         type: 'object',
         properties: {
@@ -233,7 +234,8 @@ export function buildGatewayToolDefinitions(): GatewayToolDefinition[] {
     {
       name: 'updateAppConfig',
       description:
-        'Update an imported MCP server\'s configuration. Only provided fields are applied; all others are preserved — so the user can change a single parameter (e.g. add an arg, set a timeout) without re-entering the whole config. Use this instead of remove + re-import when modifying an existing MCP. Only MCP apps are supported (not skills). Env and headers, when provided, replace the existing values. After updating, call the app to verify it still works. If you do not know the app id, call listAllAaiApps first.',
+        'Update an imported MCP server\'s configuration (partial update). Call with no args for the parameter guide.',
+      listInputSchema: buildGuideOnlyInputSchema(),
       inputSchema: {
         type: 'object',
         properties: {
@@ -339,32 +341,47 @@ export function generateGatewayToolGuide(tool: GatewayToolDefinition): string {
   return [
     `# ${tool.name}`,
     '',
-    `> **Important**: Do NOT call \`${tool.name}\` directly with arguments. It will only return this guide.`,
-    `> To perform the actual operation, you must call the \`aai:exec\` tool (another tool in this same MCP server).`,
+    `> Call \`aai:exec\` with \`tool: "${tool.name}"\` and the parameters below as \`args\`. Calling \`${tool.name}\` directly only returns this guide.`,
     '',
-    'The `aai:exec` tool accepts three parameters: `app`, `tool`, and `args`.',
-    `For this operation, leave \`app\` empty, set \`tool\` to "${tool.name}", and refer to the examples below for \`args\`.`,
-    '',
+    ...renderSchemaParameters(tool.inputSchema),
     ...(examples.length > 0
       ? [
           '',
-          '## Examples',
-          '',
-          'The examples below are complete `aai:exec` calls.',
+          '## Example',
           '',
           ...examples.flatMap((example) => [
             '```json',
-            JSON.stringify(
-              { tool: 'aai:exec', args: { tool: tool.name, args: example } },
-              null,
-              2
-            ),
+            JSON.stringify({ tool: 'aai:exec', args: { tool: tool.name, args: example } }),
             '```',
             '',
           ]),
         ]
       : []),
   ].join('\n');
+}
+
+// A compact parameter table derived from the full JSON schema, so guide-only tools still
+// document their parameters without shipping the schema on every tools/list.
+function renderSchemaParameters(schema: Record<string, unknown>): string[] {
+  const props = schema.properties;
+  if (!props || typeof props !== 'object') return [];
+  const required = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+  const rows = Object.entries(props as Record<string, Record<string, unknown>>).map(
+    ([name, p]) =>
+      `| \`${name}\` | ${parameterType(p)} | ${required.has(name) ? 'yes' : 'no'} | ${
+        typeof p.description === 'string' ? p.description.replaceAll('\n', ' ') : ''
+      } |`
+  );
+  return [
+    '| Parameter | Type | Required | Description |',
+    '|-----------|------|----------|-------------|',
+    ...rows,
+  ];
+}
+
+function parameterType(p: Record<string, unknown>): string {
+  if (Array.isArray(p.enum)) return p.enum.map((v) => `\`${JSON.stringify(v)}\``).join(' \\| ');
+  return typeof p.type === 'string' ? p.type : 'object';
 }
 
 function generateSkillImportGuide(tool: GatewayToolDefinition): string {
@@ -411,10 +428,10 @@ function generateSkillImportGuide(tool: GatewayToolDefinition): string {
     '',
     '**Before importing**, ask the user whether this skill should be enabled for the current agent only or for all agents.',
     '',
-    '## Examples',
+    '## Example',
     '',
     '```json',
-    JSON.stringify(example, null, 2),
+    JSON.stringify(example),
     '```',
     '',
     '| Parameter | Type | Required | Description |',
@@ -458,90 +475,41 @@ function generateMcpImportGuide(tool: GatewayToolDefinition): string {
   return [
     `# ${tool.name}`,
     '',
-    '> **Important**: Do NOT call `mcp:import` directly with arguments. It will only return this guide.',
-    '> To perform the actual import, you must call the `aai:exec` tool (another tool in this same MCP server).',
+    '> Call `aai:exec` with `tool: "mcp:import"` and the parameters below as `args`. Calling `mcp:import` directly only returns this guide.',
     '',
-    '## Global vs Project-Level MCP',
+    'Imports an MCP server **globally** for all projects and agents. For project-level MCP use the agent\'s native config (`.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`).',
     '',
-    '`mcp:import` imports an MCP server **globally** — it becomes visible across all projects and all agents.',
-    'Use this for MCP servers you want available everywhere (e.g. web search, image generation).',
+    '## Two-phase import',
     '',
-    'For **project-level** MCP servers that only apply to a specific codebase, use your agent\'s native config instead:',
-    '',
-    '| Agent | Project-level MCP config |',
-    '|-------|------------------------|',
-    '| Claude Code | `.mcp.json` (project root) |',
-    '| Cursor | `.cursor/mcp.json` |',
-    '| VS Code Copilot | `.vscode/mcp.json` |',
-    '| Codex CLI | `.codex/config.toml` `[mcp_servers.*]` |',
-    '',
-    '## How to Import',
-    '',
-    'The `aai:exec` tool accepts three parameters: `app`, `tool`, and `args`.',
-    'For this operation, leave `app` empty, set `tool` to `"mcp:import"`, and refer to the examples below for `args`.',
-    '',
-    '## Examples',
-    '',
-    'Phase 1 — inspect:',
+    'Phase 1 — inspect (no `summary`/`enableScope`):',
     '```json',
-    JSON.stringify(inspectExample, null, 2),
+    JSON.stringify(inspectExample),
     '```',
     '',
-    'Phase 2 — finalize import:',
+    'Phase 2 — finalize, same config plus:',
     '```json',
-    JSON.stringify(finalizeExample, null, 2),
+    JSON.stringify(finalizeExample),
     '```',
-    '',
-    '## Parameters',
-    '',
-    '### Local stdio MCP',
     '',
     '| Parameter | Type | Required | Description |',
     '|-----------|------|----------|-------------|',
-    '| `command` | string | yes | The executable only, e.g. `"npx"`, `"uvx"`, `"node"` |',
+    '| `command` | string | stdio | Executable only, e.g. `"npx"`, `"uvx"`. A JSON array `["npx","-y","pkg"]` becomes `command` + `args`. |',
     '| `args` | string[] | no | Arguments after the executable |',
-    '| `env` | object | no | Environment variables as `{ "KEY": "value" }` pairs |',
-    '| `timeout` | integer | no | Tool execution timeout in ms (default 60000) |',
-    '| `cwd` | string | no | Working directory for the process |',
-    '| `name` | string | no | Display name for the imported app |',
+    '| `env` | object | no | `{ "KEY": "value" }` pairs |',
+    '| `cwd` | string | no | Working directory (stdio) |',
+    '| `url` | string | remote | Remote MCP endpoint |',
+    '| `transport` | string | no | `"streamable-http"` (default) or `"sse"` (remote) |',
+    '| `headers` | object | no | HTTP headers (remote). Use `${VAR_NAME}` for secrets. |',
+    '| `timeout` | integer | no | Tool timeout in ms (default 60000) |',
+    '| `name` | string | no | Display name |',
     '| `summary` | string | phase 2 | Short English description of when to use this MCP |',
     '| `enableScope` | `"current"` \\| `"all"` | phase 2 | Enable for current agent or all agents |',
     '',
-    'When converting from a standard MCP JSON config where `command` is an array:',
-    '`["npx", "-y", "pkg"]` → `command: "npx"`, `args: ["-y", "pkg"]`',
+    '## API keys',
     '',
-    '### Remote MCP',
+    `Secrets live in \`${envFile}\`; reference them as \${VAR_NAME}. If the import reports missing variables: open that file with \`open ${envFile}\`, tell the user the variable names and format, and retry once they have saved the values.`,
     '',
-    '| Parameter | Type | Required | Description |',
-    '|-----------|------|----------|-------------|',
-    '| `url` | string | yes | Remote MCP endpoint URL |',
-    '| `transport` | string | no | `"streamable-http"` (default) or `"sse"` |',
-    '| `headers` | object | no | HTTP headers (e.g. `{ "Authorization": "${API_KEY}" }`). Use `${VAR_NAME}` for secrets. |',
-    '| `timeout` | integer | no | Tool execution timeout in ms (default 60000) |',
-    '| `name` | string | no | Display name for the imported app |',
-    '| `summary` | string | phase 2 | Short English description of when to use this MCP |',
-    '| `enableScope` | `"current"` \\| `"all"` | phase 2 | Enable for current agent or all agents |',
-    '',
-    '## Notes',
-    '',
-    'Phase 1 omits `summary` and `enableScope`.',
-    'Phase 2 repeats the same source config and adds `summary` and `enableScope`.',
-    '',
-    '## Environment variables & API keys',
-    '',
-    'Some MCP servers require API keys or other secrets as environment variables.',
-    `These are stored in \`${envFile}\`. Use \${VAR_NAME} placeholders in import config (e.g. headers) to reference them.`,
-    '',
-    'If the import fails due to missing environment variables:',
-    `1. Open the env file for the user: run \`open ${envFile}\` via shell.`,
-    '2. Tell the user which variables are needed, where to obtain them (e.g. provider dashboard), and the format:',
-    '   ```',
-    '   VARIABLE_NAME=paste_value_here',
-    '   ```',
-    '3. After the user confirms the values have been saved, retry `mcp:import` with the same parameters.',
-    '',
-    '> **CRITICAL**: Never ask the user to send API keys, tokens, or secrets in chat. Never offer to write secrets into files for the user.',
-    '> Instead, run `open` via shell to open the env file, tell the user the variable name and format, and let them paste the value themselves.',
+    '> Never ask the user to send API keys or tokens in chat, and never write secrets into files for them.',
   ].join('\n');
 }
 

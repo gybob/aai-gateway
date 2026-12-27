@@ -175,7 +175,7 @@ const turnTools: ToolSchema[] = [
       properties: {
         sessionId: {
           type: 'string',
-          description: 'The session ID returned by session/new.',
+          description: 'Session ID from session/new, session/list, or one the agent already has.',
         },
         outputMode,
         reviewRoute: route,
@@ -435,7 +435,7 @@ export const CODEX_APPROVAL_MODES = {
 const sessionTools: ToolSchema[] = ['list', 'status', 'resume', 'forget'].map((method, i) => ({
   name: 'session/' + method,
   description: [
-    'List registered sessions on this worker for this app.',
+    'List sessions this worker registered plus conversations the agent itself already stores (status=external). Continue any of them with turn/start.',
     'Check whether a registered session is online or recoverable.',
     'Reopen a registered session without replaying a prompt. turn/start also restores it automatically.',
     'Forget an idle registration on this worker. The adapter history is retained.',

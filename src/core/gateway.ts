@@ -67,6 +67,8 @@ export interface GatewayTextResult {
   text: string;
   isError?: boolean;
   structuredContent?: Record<string, unknown>;
+  /** The result is only a usage guide: nothing changed, so no tools/list notification is needed. */
+  guide?: boolean;
 }
 
 export interface GatewayToolInfo {
@@ -182,7 +184,7 @@ export class Gateway {
     if (!tool) {
       throw new AaiError('UNKNOWN_TOOL', `Unknown tool: ${toolName}`);
     }
-    return { text: generateGatewayToolGuide(tool) };
+    return { text: generateGatewayToolGuide(tool), guide: true };
   }
 
   // ============================================================
@@ -542,7 +544,7 @@ export class Gateway {
   ): Promise<GatewayTextResult> {
     const appId = typeof args?.app === 'string' ? args.app.trim() : '';
     if (!appId) {
-      throw new AaiError('INVALID_REQUEST', "getAppConfig requires 'app'");
+      return this.handleGatewayToolGuide('getAppConfig');
     }
 
     const rawFormat = args?.format;
@@ -561,7 +563,7 @@ export class Gateway {
   ): Promise<GatewayTextResult> {
     const appId = typeof args?.app === 'string' ? args.app.trim() : '';
     if (!appId) {
-      throw new AaiError('INVALID_REQUEST', "updateAppConfig requires 'app'");
+      return this.handleGatewayToolGuide('updateAppConfig');
     }
 
     const record = await this.resolveManageableApp(appId);

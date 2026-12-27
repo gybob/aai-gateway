@@ -1,6 +1,6 @@
 {
   "name": "aai-gateway",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "mcpName": "io.github.gybob/aai-gateway",
   "type": "module",
   "main": "dist/index.js",
